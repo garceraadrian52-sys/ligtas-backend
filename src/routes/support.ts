@@ -5,8 +5,21 @@ import { db } from '../config/firebaseAdmin';
 import { respondToFirestoreResourceExhausted } from '../services/firestoreErrors';
 import { requireAuth, requireOfficial, type AuthenticatedRequest } from '../middleware/auth';
 import { isMunicipalityAdmin } from '../services/roles';
+import { emergencyOperationsSummary, endEmergencyOperations } from '../services/emergencyClosure';
 
 const router = Router();
+router.get('/emergency-mode/summary', requireAuth, requireOfficial, async (req: AuthenticatedRequest,res) => {
+  if (!isMunicipalityAdmin(req.user!.role)) return res.status(403).json({error:'Only municipality administrators can review emergency closure.'});
+  res.set('Cache-Control','no-store');
+  try { res.json({data:await emergencyOperationsSummary(db)}); }
+  catch { res.status(503).json({error:'Emergency operations could not be verified. Please retry.'}); }
+});
+router.post('/emergency-mode/end', requireAuth, requireOfficial, async (req: AuthenticatedRequest,res) => {
+  if (!isMunicipalityAdmin(req.user!.role)) return res.status(403).json({error:'Only municipality administrators can end emergency operations.'});
+  res.set('Cache-Control','no-store');
+  try { const data=await endEmergencyOperations(db,req.user!,req.body); invalidateFirestoreReadCache('auditLogs:'); res.json({data}); }
+  catch(error:any) { res.status(error.status ?? 503).json({error:error.status ? error.message : 'Emergency closure could not be confirmed. Refresh the status before retrying.'}); }
+});
 router.get('/support', requireAuth, requireOfficial, async (_req: AuthenticatedRequest, res) => {
   try {
     const snapshot = await db.collection('emergencyContacts').get();
