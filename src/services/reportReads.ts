@@ -1,3 +1,4 @@
+import { newestReportFirst } from './reportOrder';
 import { db } from '../config/firebaseAdmin';
 import { cachedFirestoreRead, invalidateFirestoreReadCache } from './firestoreReadCache';
 
@@ -10,7 +11,7 @@ export function listReports(barangayId: string | null): Promise<ReportRecord[]> 
     const reports = db.collection('reports');
     const query = barangayId === null ? reports : reports.where('barangayId', '==', barangayId);
     const snapshot = await query.get();
-    return snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    return snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id })).sort(newestReportFirst);
   });
 }
 
