@@ -1,3 +1,4 @@
+import { newestReportFirst } from './reportOrder';
 import { db } from '../config/firebaseAdmin';
 import { isMunicipalityAdmin } from './roles';
 import { validDocumentId } from './inputValidation';
@@ -44,8 +45,8 @@ export function suggestRelatedReports(base: RecordData, candidates: RecordData[]
     .flatMap(item => {
       if (!isMunicipalityAdmin(actor.role) && item.barangayId !== actor.barangayId) return [];
       const distanceMetres = relatedReportDistance(base, item);
-      return distanceMetres === null ? [] : [{ ...item, distanceMetres }];
-    }).sort((a, b) => a.distanceMetres - b.distanceMetres).slice(0, 30);
+      return distanceMetres === null ? [] : [{ ...item, id: String(item.id), distanceMetres }];
+    }).sort(newestReportFirst).slice(0, 30);
 }
 
 /** Membership, reviews, mirrors and audit events commit together; originals/evidence are untouched. */
