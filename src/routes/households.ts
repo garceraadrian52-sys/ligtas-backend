@@ -6,6 +6,8 @@ import { findHouseholdByDisplayId, normalizeHouseholdDisplayId } from '../servic
 import { respondToFirestoreResourceExhausted } from '../services/firestoreErrors';
 import { HouseholdError, createResidentHousehold, decideHouseholdMembership, householdReference,
   previewHousehold, requestHouseholdJoin, saveHouseholdMembers } from '../services/householdMembership';
+import { loadHouseholdAttendance } from '../services/householdAttendance';
+import { AttendanceError } from '../services/evacuationAttendance';
 
 const router = Router();
 
@@ -13,7 +15,7 @@ async function operation(res: Response, run: () => Promise<unknown>, status = 20
   try {
     res.status(status).json({ data: await run() });
   } catch (error) {
-    if (error instanceof HouseholdError) return res.status(error.status).json({ error: error.message });
+    if (error instanceof HouseholdError || error instanceof AttendanceError) return res.status(error.status).json({ error: error.message });
     if (respondToFirestoreResourceExhausted(res, error)) return;
     console.error('Household operation failed:', (error as { code?: unknown })?.code ?? 'unknown');
     res.status(503).json({ error: 'Household services are temporarily unavailable. Please try again.' });
@@ -36,6 +38,8 @@ router.post('/requests/:requestId/decision', requireAuth, (req: AuthenticatedReq
 router.patch('/:id/details', requireAuth, (req: AuthenticatedRequest, res) => {
   return operation(res, () => saveHouseholdMembers(db, req.user!.uid, String(req.params.id), req.body));
 });
+router.get('/:id/attendance', requireAuth, (req: AuthenticatedRequest, res) =>
+  operation(res, () => loadHouseholdAttendance(db, req.user!.uid, String(req.params.id))));
 router.post('/:id/reference', requireAuth, (req: AuthenticatedRequest, res) => {
   return operation(res, () => householdReference(db, req.user!.uid, String(req.params.id)));
 });

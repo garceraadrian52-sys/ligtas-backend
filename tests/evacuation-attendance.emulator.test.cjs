@@ -35,6 +35,22 @@ if (!host) {
   });
   after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); await db.terminate(); await deleteApp(app); });
   const input = (id, memberIds = ['a', 'b']) => ({ id, householdId: 'H-ABCDE', memberIds });
+  test('panel revisions: four-member household splits centers, concurrent duplicates count once and individual checkout retains the other stays',async()=>{
+    await db.doc('users/second-operator').set({role:'BARANGAY_OFFICIAL',barangayId:'borol_2nd'});
+    await db.doc('evacuationCenters/second').set({name:'Second center',barangayId:'borol_2nd',capacity:10,occupied:0,currentOccupancy:0,occupancyCount:0,status:'OPEN'});
+    const original={name:'Household',displayId:'HH-00001',barangayId:'borol_2nd',createdBy:'resident',memberUids:['resident'],members:['a','b','c','d'].map(id=>({id,name:id}))};
+    await db.doc('households/H-ABCDE').set(original);await db.doc('users/resident').update({householdId:'H-ABCDE'});
+    await recordAttendance(db,'operator','center',input('first',['a']));await recordAttendance(db,'second-operator','second',input('second',['b']));
+    const {loadHouseholdAttendance}=require('../dist/services/householdAttendance');
+    let roster=await loadHouseholdAttendance(db,'resident','H-ABCDE');assert.equal(roster.totalMembers,4);assert.equal(roster.checkedInCount,2);assert.deepEqual(roster.members.map(row=>[row.id,row.status,row.centerId]),[['a','Checked In','center'],['b','Checked In','second'],['c','Not Checked In',null],['d','Not Checked In',null]]);
+    const {loadCenterAttendanceSummary}=require('../dist/services/centerAttendanceSummary');
+    const summary=await loadCenterAttendanceSummary(db,{role:'BARANGAY_OFFICIAL',barangayId:'borol_1st'},'center');assert.equal(summary.activeOccupancy,1);assert.equal(summary.reconciliation.state,'matched');assert.equal(summary.households[0].checkedInCount,2);
+    const concurrent=await Promise.all([recordAttendance(db,'operator','center',input('third-a',['c'])),recordAttendance(db,'second-operator','second',input('third-b',['c']))]);assert.equal(concurrent.reduce((count,row)=>count+row.addedCount,0),1);
+    const occupancy=async()=>((await db.doc('evacuationCenters/center').get()).get('occupied')+(await db.doc('evacuationCenters/second').get()).get('occupied'));
+    assert.equal(await occupancy(),3);await checkoutCenterAttendance(db,'operator','center','first',['a']);await checkoutCenterAttendance(db,'operator','center','first',['a']);assert.equal(await occupancy(),2);
+    roster=await loadHouseholdAttendance(db,'resident','H-ABCDE');assert.equal(roster.members[0].status,'Checked Out');assert.ok(roster.members[0].checkedOutAt);assert.equal(roster.members[1].status,'Checked In');assert.equal(roster.members[3].status,'Not Checked In');assert.deepEqual((await db.doc('households/H-ABCDE').get()).data(),original);
+    assert.deepEqual((await db.doc('evacuationRecords/first').get()).get('memberIds'),['a']);
+  });
   const call = (path, uid = 'operator', body) => fetch(base + '/evacuation-centers' + path, { method: body === undefined ? 'GET' : 'POST', headers: { ...(uid ? { Authorization: 'Bearer ' + uid } : {}), 'Content-Type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   test('real concurrent cross-barangay checks and partial duplicates increment occupancy only for unique members', async () => {
     const results = await Promise.all([recordAttendance(db, 'operator', 'center', input('one')), recordAttendance(db, 'operator', 'center', input('two'))]);

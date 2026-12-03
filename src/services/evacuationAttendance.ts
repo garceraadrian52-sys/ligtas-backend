@@ -5,10 +5,10 @@ import { parseHouseholdJoinReference } from './householdReference';
 import { validDocumentId, validText } from './inputValidation';
 import { isMunicipalityAdmin, normalizeRole } from './roles';
 import { auditRecord } from './auditLog';
+import { memberStays, activeAttendanceFields, AttendanceError } from './memberAttendance';
+import { householdRoster } from './householdAttendance';
 
-export class AttendanceError extends Error {
-  constructor(readonly status: number, message: string, readonly code = 'invalid_attendance') { super(message); }
-}
+export { AttendanceError } from './memberAttendance';
 const fail = (status: number, message: string, code?: string): never => { throw new AttendanceError(status, message, code); };
 const canonical = (value: unknown) => String(value ?? '').toLowerCase().replace(/^barangay[\s_-]*/, '').replace(/[\s_-]/g, '');
 const localBarangays = new Set(boundaries.features.map(item => canonical(item.properties.id)));
@@ -69,7 +69,8 @@ export function attendanceHousehold(db: Firestore, uid: string, centerId: string
       head: String(result.data.head ?? result.data.members.find((member: any) => member.relationship === 'Head')?.name ?? ''),
       barangayId: result.data.barangayId,
       members: result.data.members.map((member: any) => ({ id: member.id, name: String(member.name ?? member.id), relationship: String(member.relationship ?? 'Household member') })),
-      activeMemberIds: Array.isArray(active?.memberIds) ? active.memberIds : [], activeCenterId: active?.evacuationCenterId ?? null };
+      activeMemberIds: Array.isArray(active?.memberIds) ? active.memberIds : [], activeCenterId: active?.evacuationCenterId ?? null,
+      activeMemberCenters: Object.fromEntries(Object.entries(memberStays(active)).map(([id, stay]) => [id, stay.centerId])) };
   });
 }
 function totals(center: any) {
@@ -117,14 +118,14 @@ export function recordAttendance(db: Firestore, uid: string, centerId: string, b
     if (active) { municipality(active); await barangay(tx, db, active.barangayId); }
     const existing: string[] = active?.memberIds ?? [];
     if (!Array.isArray(existing) || existing.some(id => typeof id !== 'string') || new Set(existing).size !== existing.length) fail(409, 'Active attendance needs administrator review.');
-    if (existing.length && !validDocumentId(active?.evacuationCenterId)) fail(409, 'Active attendance needs administrator review.');
+    const stays = memberStays(active);
+    if (Object.values(stays).some(stay => !validDocumentId(stay.centerId))) fail(409, 'Active attendance needs administrator review.');
     const eligible = selected.filter(id => !existing.includes(id));
     const reviewOnly = body.duplicateReviewOnly === true;
     const added = reviewOnly ? [] : eligible, now = new Date();
     const result: AttendanceResult = { status: reviewOnly && eligible.length ? 'already_processed' : added.length ? 'checked_in' : 'already_checked_in', addedCount: added.length,
       duplicateCount: selected.length - eligible.length, centerId: !added.length ? active?.evacuationCenterId ?? centerId : centerId };
     if (added.length) {
-      if (existing.length && active?.evacuationCenterId !== centerId) fail(409, 'This household is checked in at another center. Check out before transferring.');
       const { occupied, capacity } = totals(center);
       if (center.active === false || center.isActive === false || ['FULL', 'CLOSED', 'UNAVAILABLE', 'INACTIVE', 'DEACTIVATED'].includes(String(center.status ?? 'OPEN').toUpperCase())) fail(409, 'This evacuation center is unavailable. Select an active center.');
       if (existing.length + added.length > 100 || (capacity > 0 && occupied + added.length > capacity)) fail(409, 'This center has insufficient capacity. Select another center.');
@@ -138,9 +139,10 @@ export function recordAttendance(db: Firestore, uid: string, centerId: string, b
         ...(manual ? { contact: typeof body.contact === 'string' ? body.contact.slice(0, 50) : '' } : {}),
         status: 'checked_in', recordedBy: uid, recordedByName: String(profile.name ?? profile.displayName ?? 'Official'),
         recordedAt: now, observedAt: typeof body.observedAt === 'string' && Number.isFinite(Date.parse(body.observedAt)) ? body.observedAt : now.toISOString(),
-        createdAt: now, updatedAt: now, attendanceVersion: 2 });
-      tx.set(activeRef, { householdId: body.householdId, evacuationCenterId: centerId, memberIds: [...existing, ...added],
-        barangayId, centerBarangayId: center.barangayId, lastAttendanceId: body.id, updatedAt: now });
+        createdAt: now, updatedAt: now, attendanceVersion: 3 });
+      for (const id of added) stays[id] = { centerId, recordId: body.id, checkedInAt: now, centerBarangayId:center.barangayId };
+      tx.set(activeRef, { householdId: body.householdId, ...activeAttendanceFields(stays),
+        barangayId, lastAttendanceId: body.id, updatedAt: now });
       tx.update(centerRef, { occupied: occupied + added.length, currentOccupancy: occupied + added.length,
         occupancyCount: occupied + added.length, lastAttendanceId: body.id, updatedAt: now });
       tx.create(db.doc('auditLogs/attendance-' + body.id), auditRecord({ actorId: uid, actorName: String(profile.name ?? 'Official'), actorRole: role,
@@ -176,18 +178,20 @@ export function checkoutCenterAttendance(db: Firestore, uid: string, centerId: s
       fail(409, 'Attendance totals need reconciliation by an administrator. No changes were made.');
     }
     const existing: string[] = active?.memberIds ?? [];
-    if (!active || active.evacuationCenterId !== centerId || !Array.isArray(members) || !Array.isArray(existing)
+    const stays = memberStays(active);
+    if (!active || !Array.isArray(members) || !Array.isArray(existing)
       || original.length !== record!.peopleCount || new Set(original).size !== original.length
-      || new Set(existing).size !== existing.length || !remaining.every(id => existing.includes(id)) || occupied < members.length) fail(409, 'Attendance totals need reconciliation by an administrator. No changes were made.');
+      || new Set(existing).size !== existing.length || !remaining.every(id => existing.includes(id) && stays[id]?.centerId === centerId && (!stays[id].recordId || stays[id].recordId === recordId)) || occupied < members.length) fail(409, 'Attendance totals need reconciliation by an administrator. No changes were made.');
     const now = new Date(), next = occupied - members.length;
     const fullyCheckedOut = members.length === remaining.length;
     tx.update(recordRef, { status: fullyCheckedOut ? 'checked_out' : 'checked_in',
       memberCheckouts: {...record!.memberCheckouts, ...Object.fromEntries(members.map(id=>[id,{checkedOutAt:now,checkedOutBy:uid}]))},
       ...(fullyCheckedOut ? {checkedOutAt:now,checkedOutBy:uid} : {}), updatedAt: now });
-    tx.update(activeRef, { memberIds: existing.filter(id => !members.includes(id)), lastAttendanceId: recordId, updatedAt: now });
+    for (const id of members) delete stays[id];
+    tx.update(activeRef, { ...activeAttendanceFields(stays), lastAttendanceId: recordId, updatedAt: now });
     tx.update(centerRef, { occupied: next, currentOccupancy: next, occupancyCount: next, lastAttendanceId: recordId, updatedAt: now });
     tx.create(db.collection('auditLogs').doc(), auditRecord({ actorId: uid, actorName: String(profile.name ?? 'Official'), actorRole: role,
-      actorBarangayId: profile.barangayId ?? null, action: 'evacuation_checkout', targetType: 'evacuationRecord', targetId: recordId, details: { centerId, peopleCount: members.length } }));
+      actorBarangayId: profile.barangayId ?? null, action: 'evacuation_checkout', targetType: 'evacuationRecord', targetId: recordId, details: { centerId, peopleCount: members.length, recordIds:[recordId] } }));
     return { status: fullyCheckedOut ? 'checked_out' : 'partially_checked_out', checkedOutCount: members.length };
   });
 }
@@ -207,7 +211,7 @@ export async function listCenterAttendance(db: Firestore, uid: string) {
     try { municipality(data); return localBarangays.has(canonical(data.barangayId)); } catch { return false; }
   }).map(item => [item.id, item.data()]));
   const unique = new Map(snapshots.flatMap(snapshot => snapshot.docs).map(item => [item.id, item]));
-  return [...unique.values()].flatMap(item => {
+  const rows = [...unique.values()].flatMap(item => {
     const data = item.data();
     if (!permitted.has(data.evacuationCenterId) || !localBarangays.has(canonical(data.barangayId))) return [];
     if (!isMunicipalityAdmin(profile!.role) && canonical(data.barangayId) !== canonical(profile!.barangayId)
@@ -224,7 +228,18 @@ export async function listCenterAttendance(db: Firestore, uid: string) {
       householdDisplayId: data.householdDisplayId ?? data.householdReference ?? null,
       evacuationCenterId: data.evacuationCenterId, evacuationCenter: data.evacuationCenter ?? data.centerName ?? '',
       memberIds, memberNames: data.status==='checked_out'||!data.memberCheckouts ? data.memberNames??[] : memberIds.map(id=>(data.memberNames||[])[originalIds.indexOf(id)]||'Name not recorded'), peopleCount: data.status==='checked_out'||!data.memberCheckouts?data.peopleCount??0:memberIds.length,
+      originalMemberIds: originalIds, originalMemberNames: data.memberNames ?? [], memberCheckouts: Object.fromEntries(Object.entries(data.memberCheckouts ?? {}).map(([id,checkout])=>[id,{checkedOutAt:millis((checkout as any)?.checkedOutAt)}])),
+      checkedOutAt: millis(data.checkedOutAt), barangayId: data.barangayId ?? null,
       status: data.status ?? 'checked_in', recordedBy: data.recordedBy ?? null,
       recordedAt: millis(data.observedAt) ?? millis(data.recordedAt) ?? millis(data.createdAt) }];
   });
+  const householdIds = [...new Set(rows.filter(row => row.status === 'checked_in').map(row => row.householdId).filter(validDocumentId))];
+  const rosters = new Map(await Promise.all(householdIds.map(async id => {
+    const house=await db.doc('households/' + id).get();
+    const completeScope=isMunicipalityAdmin(profile!.role)||canonical(house.data()?.barangayId)===canonical(profile!.barangayId);
+    const history=completeScope?[...unique.values()].filter(doc=>doc.data().householdId===id).map(doc=>({...doc.data(),id:doc.id})):
+      (await records.where('householdId','==',id).get()).docs.map(doc=>({...doc.data(),id:doc.id}));
+    return [id, house.exists ? householdRoster(id, house.data(), history) : null] as const;
+  })));
+  return rows.map(row => ({...row, householdRoster:rosters.get(row.householdId) ?? null}));
 }
