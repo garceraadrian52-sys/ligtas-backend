@@ -5,7 +5,7 @@ import { validDocumentId } from './inputValidation';
 import { recordedMillis, reportStatus } from './reportAnalytics';
 import { auditActor, logActionInTransaction } from './auditLog';
 import { invalidateReportReads } from './reportReads';
-import { consolidateFloodCoverage, floodCoordinate, inactiveFloodReport, savedFloodPaths } from './floodCoverage';
+import { consolidateFloodCoverage, floodCoordinate, floodRoadName, inactiveFloodReport, savedFloodPaths } from './floodCoverage';
 import { isInBalagtas } from './balagtasMonitoring';
 
 type Actor = { uid: string; name: string; role: string; barangayId: string | null };
@@ -29,7 +29,7 @@ function floodGroups(records: RecordData[]) {
     const inside = !position || isInBalagtas({ latitude: position[0], longitude: position[1] });
     const paths = inside ? savedFloodPaths(record, isInBalagtas) : [];
     return { record, id: String(record.id), position: inside ? position ?? paths[0]?.[0] ?? null : null, paths,
-      roadId: record.matchedRoadId ?? record.selectedRoadId, createdAt: reportSubmissionMillis(record) };
+      roadId: record.matchedRoadId ?? record.selectedRoadId, roadName: floodRoadName(record), createdAt: reportSubmissionMillis(record) };
   }), false);
 }
 function point(record: RecordData): number[] | null {
@@ -112,6 +112,8 @@ export async function changeReportIncident(actor: Actor, anchorId: string, input
       if (!admin && record.submittedByOfficial) throw new IncidentError('Select resident reports for BO verification.', 403);
       if (record.incidentId && record.incidentId !== incidentRef.id) throw new IncidentError('A report already belongs to another incident. Ungroup it first.');
       if (nextIds.includes(record.id) && !groupable(record)) throw new IncidentError('Only pending or verified reports can be grouped.');
+      if (operation === 'group' && input.requireVerified === true && nextIds.includes(record.id) && reportStatus(record) !== 'Verified')
+        throw new IncidentError('Only verified reports can be managed together. Refresh and try again.');
       if (nextIds.includes(record.id) && reportType(record) !== reportType(anchor)) throw new IncidentError('Group reports of the same type.');
       return record;
     });

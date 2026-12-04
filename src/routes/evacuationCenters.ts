@@ -11,7 +11,10 @@ import { respondToFirestoreResourceExhausted } from '../services/firestoreErrors
 import { allocateDisplayId } from '../services/recordDisplayIds';
 import { logActionInTransaction } from '../services/auditLog';
 import { invalidateFirestoreReadCache } from '../services/firestoreReadCache';
-import { AttendanceError, attendanceHousehold, recordAttendance, checkoutCenterAttendance, listCenterAttendance } from '../services/evacuationAttendance';
+import {
+  AttendanceError, attendanceHousehold, recordAttendance, checkoutCenterAttendance, listCenterAttendance,
+  previewHouseholdCheckout, checkoutHouseholdAttendance,
+} from '../services/evacuationAttendance';
 const router = Router();
 router.use(requireAuth, requireOfficial);
 
@@ -29,6 +32,16 @@ router.post('/:id/household', (req: AuthenticatedRequest, res) =>
   attendanceOperation(res, () => attendanceHousehold(db, req.user!.uid, String(req.params.id), req.body?.reference)));
 router.post('/:id/attendance', (req: AuthenticatedRequest, res) =>
   attendanceOperation(res, () => recordAttendance(db, req.user!.uid, String(req.params.id), req.body)));
+router.get('/:id/attendance/households/:householdId/checkout', (req: AuthenticatedRequest, res) => {
+  res.set('Cache-Control', 'no-store');
+  return attendanceOperation(res, () => previewHouseholdCheckout(db, req.user!.uid, String(req.params.id), String(req.params.householdId)));
+});
+router.post('/:id/attendance/households/:householdId/checkout', (req: AuthenticatedRequest, res) =>
+  attendanceOperation(res, async () => {
+    const data = await checkoutHouseholdAttendance(db, req.user!.uid, String(req.params.id), String(req.params.householdId), req.body?.confirmation);
+    if (data.status === 'checked_out') invalidateFirestoreReadCache('auditLogs:');
+    return data;
+  }));
 router.post('/:id/attendance/:recordId/checkout', (req: AuthenticatedRequest, res) =>
   attendanceOperation(res, () => checkoutCenterAttendance(db, req.user!.uid, String(req.params.id), String(req.params.recordId), req.body?.memberIds)));
 

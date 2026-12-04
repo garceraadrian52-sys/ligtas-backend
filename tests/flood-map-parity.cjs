@@ -52,19 +52,23 @@ test('actual mobile and web adapters produce identical coverage, ordering and se
     latitude: start, longitude: 120.9054, path: [[start, 120.9054], [end, 120.9054]], status: 'Verified', verification: 'Verified', createdAt, waterLevel, ...extra });
   const reports = [make('a', 14.8187, 14.8189, 100, 'Chest Deep'), make('b', 14.819, 14.8188, 200, 'Knee Deep'),
     make('c', 14.8189, 14.8192, 300, 'Waist Deep'), make('far', 14.82, 14.8202, 400, 'Knee Deep'),
-    make('old', 14.8187, 14.82, 500, 'Chest Deep', { status: 'Resolved' }), make('point', 14.8187, 14.8187, 150, 'Knee Deep', { path: null }),
-    make('point-2', 14.818701, 14.818701, 220, 'Ankle Deep', { path: null })];
+    make('old', 14.8187, 14.82, 500, 'Chest Deep', { status: 'Resolved' }),
+    make('point', 14.81871, 14.81871, 150, 'Knee Deep', { path: null, longitude: 120.905403 }),
+    make('point-2', 14.818701, 14.818701, 220, 'Ankle Deep', { path: null }),
+    make('pending', 14.8187, 14.8187, 600, 'Chest Deep', { path: null, status: 'Pending', verification: 'Pending' }),
+    make('different-road', 14.81871, 14.81871, 250, 'Waist Deep', { path: null, location: 'Texas Street' })];
   const before = structuredClone(reports);
   const mobileView = withFloodGroups({ roads: reports.map(r => approvedRoadIssue(r.id, r, 'Now')).filter(Boolean), centers: [], tab: 'roads', currentLocation: null });
   const webView = groupOverlappingFloodReports(monitoringRecords({ reports }));
   assert.deepEqual(mobileView.floodGroups.map(group => ({ ids: group.reports.map(r => r.id), paths: group.paths, severity: group.highestWaterLevel, pin: group.position })),
     webView.filter(r => r.overlapReports).map(group => ({ ids: group.overlapReports.map(r => r.id.replace('flood:', '')), paths: group.coveragePaths, severity: group.highestWaterLevel, pin: group.position })));
-  assert.deepEqual(mobileView.floodGroups.map(group => group.reports.map(r => r.id)), [['c', 'b', 'a'], ['point-2', 'point']]);
+  assert.deepEqual(mobileView.floodGroups.map(group => group.reports.map(r => r.id)), [['c', 'point-2', 'b', 'point', 'a']]);
+  assert(webView.some(item => item.id === 'flood:pending' && !item.overlapReports && !item.coveragePaths.length));
   assert(!mobileView.roads.some(r => r.id === 'old'));
   assert(!webView.some(r => r.id === 'flood:old'));
   const updated = reports.map(report => report.id === 'c' ? { ...report, status: 'Resolved' } : report);
-  const remaining = groupOverlappingFloodReports(monitoringRecords({ reports: updated })).find(row => row.id === 'flood:b');
-  assert.deepEqual(remaining.overlapReports.map(row => row.id), ['flood:b', 'flood:a']);
+  const remaining = groupOverlappingFloodReports(monitoringRecords({ reports: updated })).find(row => row.id === 'flood:point-2');
+  assert.deepEqual(remaining.overlapReports.map(row => row.id), ['flood:point-2', 'flood:b', 'flood:point', 'flood:a']);
   assert.equal(remaining.coveragePaths.length, 1);
   assert.equal(Math.max(...remaining.coveragePaths[0].map(point => point[0])), 14.819);
   assert.deepEqual(reports, before);

@@ -54,6 +54,20 @@ test('manual grouping rejects unrelated flood extents before making any writes',
   assert.equal(documents.get('reports/a').status, 'Pending');
   assert.equal(audit('reports_grouped').length, 0);
 });
+
+test('verified-only management rejects stale pending selections without performing verification', async () => {
+  reset();
+  documents.set('reports/a', { ...base, status: 'Verified', verification: 'Verified', verifiedAt: base.createdAt });
+  await assert.rejects(changeReportIncident(admin, 'a', { reportIds: ['a', 'b'], requireVerified: true }), { status: 409 });
+  assert.equal(documents.get('reports/b').status, 'Pending');
+  assert.equal(documents.get('reports/a').incidentId, undefined);
+  assert.equal(audit('report_verified').length, 0);
+  documents.set('reports/b', { ...base, status: 'Verified', verification: 'Verified' });
+  const incident = await changeReportIncident(admin, 'a', { reportIds: ['a', 'b'], requireVerified: true });
+  assert.equal(incident.reportCount, 2);
+  assert.equal(documents.get('reports/a').verifiedAt, base.createdAt);
+  assert.equal(audit('report_verified').length, 0);
+});
 test('BO verification/grouping atomically preserves originals, evidence, mirrors and records audits once', async () => {
   reset(); documents.set('reports/b', { ...base, roadConditionId: 'b' }); documents.set('roadConditions/b', { status: 'LIMITED', reportStatus: 'Pending' });
   const result = await changeReportIncident(bo, 'a', { reportIds: ['a', 'b'] });

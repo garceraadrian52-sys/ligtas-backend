@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { Firestore, Transaction } from 'firebase-admin/firestore';
+import type { DocumentData, DocumentReference, Firestore, Transaction } from 'firebase-admin/firestore';
 import boundaries from '../config/barangayBoundaries.json';
 import { parseHouseholdJoinReference } from './householdReference';
 import { validDocumentId, validText } from './inputValidation';
@@ -32,15 +32,19 @@ async function operator(tx: Transaction, db: Firestore, uid: string, centerId: s
   const role = normalizeRole(profile!.role);
   if (!isMunicipalityAdmin(role) && role !== 'BARANGAY_OFFICIAL') fail(403, 'Only authorized officials can record attendance.');
   municipality(profile!);
+  const location = await authorizedCenter(tx, db, centerId, profile!, role);
+  if (role === 'BARANGAY_OFFICIAL') await barangay(tx, db, profile!.barangayId);
+  return { profile: profile!, role, ...location };
+}
+async function authorizedCenter(tx: Transaction, db: Firestore, centerId: string, profile: DocumentData, role: string) {
   const centerRef = db.doc('evacuationCenters/' + centerId), center = (await tx.get(centerRef)).data();
   if (!center) fail(404, 'Evacuation center no longer exists.');
   municipality(center!);
   await barangay(tx, db, center!.barangayId);
-  if (role === 'BARANGAY_OFFICIAL') {
-    await barangay(tx, db, profile!.barangayId);
-    if (canonical(profile!.barangayId) !== canonical(center!.barangayId)) fail(403, 'You are not authorized to operate this evacuation center.');
+  if (role === 'BARANGAY_OFFICIAL' && canonical(profile.barangayId) !== canonical(center!.barangayId)) {
+    fail(403, 'You are not authorized to operate this evacuation center.');
   }
-  return { profile: profile!, role, center: center!, centerRef };
+  return { center: center!, centerRef };
 }
 async function household(tx: Transaction, db: Firestore, reference: unknown) {
   const parsed = parseHouseholdJoinReference(reference);
@@ -184,9 +188,7 @@ export function checkoutCenterAttendance(db: Firestore, uid: string, centerId: s
       || new Set(existing).size !== existing.length || !remaining.every(id => existing.includes(id) && stays[id]?.centerId === centerId && (!stays[id].recordId || stays[id].recordId === recordId)) || occupied < members.length) fail(409, 'Attendance totals need reconciliation by an administrator. No changes were made.');
     const now = new Date(), next = occupied - members.length;
     const fullyCheckedOut = members.length === remaining.length;
-    tx.update(recordRef, { status: fullyCheckedOut ? 'checked_out' : 'checked_in',
-      memberCheckouts: {...record!.memberCheckouts, ...Object.fromEntries(members.map(id=>[id,{checkedOutAt:now,checkedOutBy:uid}]))},
-      ...(fullyCheckedOut ? {checkedOutAt:now,checkedOutBy:uid} : {}), updatedAt: now });
+    writeRecordCheckout(tx, recordRef, record!, members, uid, now, fullyCheckedOut);
     for (const id of members) delete stays[id];
     tx.update(activeRef, { ...activeAttendanceFields(stays), lastAttendanceId: recordId, updatedAt: now });
     tx.update(centerRef, { occupied: next, currentOccupancy: next, occupancyCount: next, lastAttendanceId: recordId, updatedAt: now });
@@ -195,6 +197,147 @@ export function checkoutCenterAttendance(db: Firestore, uid: string, centerId: s
     return { status: fullyCheckedOut ? 'checked_out' : 'partially_checked_out', checkedOutCount: members.length };
   });
 }
+function writeRecordCheckout(tx: Transaction, ref: DocumentReference, record: DocumentData,
+  members: string[], uid: string, now: Date, complete: boolean) {
+  tx.update(ref, {
+    status: complete ? 'checked_out' : 'checked_in',
+    memberCheckouts: {
+      ...record.memberCheckouts,
+      ...Object.fromEntries(members.map(id => [id, { checkedOutAt: now, checkedOutBy: uid }])),
+    },
+    ...(complete ? { checkedOutAt: now, checkedOutBy: uid } : {}),
+    updatedAt: now,
+  });
+}
+
+const checkoutReviewMessage = 'Household attendance needs administrator review. No changes were made.';
+const checkoutChangedMessage = 'Household attendance changed. Review the current members and try again.';
+
+async function householdCheckoutPlan(tx: Transaction, db: Firestore, uid: string, centerId: string,
+  householdId: string, actor: Awaited<ReturnType<typeof operator>>) {
+  const activeRef = db.doc('activeEvacuations/' + householdId);
+  const active = (await tx.get(activeRef)).data();
+  if (!active || Array.isArray(active.memberIds) && active.memberIds.length === 0) {
+    fail(409, checkoutChangedMessage, 'attendance_changed');
+  }
+  const ids: unknown = active!.memberIds;
+  if ((active!.householdId !== undefined && active!.householdId !== householdId) || !Array.isArray(ids) || ids.length > 100
+    || ids.some(id => !validText(id, 150)) || new Set(ids).size !== ids.length) fail(409, checkoutReviewMessage);
+  municipality(active!);
+  if (active!.barangayId !== undefined) await barangay(tx, db, active!.barangayId);
+
+  const stays = memberStays(active);
+  const centerIds = [...new Set(Object.values(stays).map(stay => stay.centerId))];
+  if (centerIds.some(id => !validDocumentId(id))) fail(409, checkoutReviewMessage);
+  if (!centerIds.includes(centerId)) fail(409, checkoutChangedMessage, 'attendance_changed');
+  const centers = new Map(await Promise.all(centerIds.map(async id => {
+    const location = id === centerId ? actor : await authorizedCenter(tx, db, id, actor.profile, actor.role);
+    const { occupied } = totals(location.center);
+    const checkoutCenter = { ...location, occupied, count: 0, lastRecordId: '' };
+    return [id, checkoutCenter] as const;
+  })));
+
+  // Current stays have immutable record IDs. Resolve the older single-center index only
+  // when a legacy stay lacks its record ID.
+  const recordIds = [...new Set(Object.values(stays).map(stay => stay.recordId))];
+  if (recordIds.some(id => id !== null && !validDocumentId(id))) fail(409, checkoutReviewMessage);
+  const snapshots = recordIds.includes(null)
+    ? (await tx.get(db.collection('evacuationRecords').where('householdId', '==', householdId)
+      .where('status', '==', 'checked_in').limit(101))).docs
+    : await Promise.all(recordIds.map(id => tx.get(db.doc('evacuationRecords/' + id))));
+  if (snapshots.length > 100) fail(409, checkoutReviewMessage);
+
+  const updates: { ref: DocumentReference; record: DocumentData; members: string[] }[] = [];
+  const memberRows = new Map<string, {
+    memberId: string; name: string; centerId: string; centerName: string; recordId: string;
+  }>();
+  for (const snapshot of snapshots) {
+    const record = snapshot.data();
+    if (!record || record.householdId !== householdId || record.status !== 'checked_in') fail(409, checkoutReviewMessage);
+    const location = centers.get(record!.evacuationCenterId);
+    const original: string[] = record!.memberIds;
+    if (!location || !Array.isArray(original) || original.length !== record!.peopleCount || original.length > 100
+      || original.some(id => !validText(id, 150)) || new Set(original).size !== original.length) fail(409, checkoutReviewMessage);
+    municipality(record!);
+    if (active!.barangayId === undefined || record!.barangayId !== active!.barangayId) await barangay(tx, db, record!.barangayId);
+    const remaining = original.filter(id => !Object.prototype.hasOwnProperty.call(record!.memberCheckouts ?? {}, id));
+    if (!remaining.length) fail(409, checkoutReviewMessage);
+    for (const id of remaining) {
+      const stay = stays[id];
+      if (memberRows.has(id) || stay?.centerId !== record!.evacuationCenterId
+        || (stay.recordId !== null && stay.recordId !== snapshot.id)) fail(409, checkoutReviewMessage);
+      memberRows.set(id, {
+        memberId: id, name: String(record!.memberNames?.[original.indexOf(id)] ?? id),
+        centerId: stay.centerId, centerName: String(location!.center.name ?? stay.centerId), recordId: snapshot.id,
+      });
+    }
+    location!.count += remaining.length;
+    location!.lastRecordId = snapshot.id;
+    updates.push({ ref: snapshot.ref, record: record!, members: remaining });
+  }
+  if (memberRows.size !== Object.keys(stays).length
+    || [...centers.values()].some(center => center.occupied < center.count)) fail(409, checkoutReviewMessage);
+  if (updates.some(({ record }) => !record.manual)) {
+    const registered = await household(tx, db, householdId);
+    if (registered.id !== householdId) fail(409, checkoutReviewMessage);
+    for (const member of registered.data.members) {
+      const row = memberRows.get(member.id);
+      if (row) row.name = String(member.name ?? row.name);
+    }
+  }
+  const members = [...memberRows.values()].sort((a, b) => a.memberId < b.memberId ? -1 : a.memberId > b.memberId ? 1 : 0);
+  const confirmation = createHash('sha256')
+    .update(JSON.stringify({ uid, centerId, householdId, members })).digest('hex');
+  const preview = {
+    householdId, confirmation,
+    members: members.map(({ memberId, name, centerId, centerName }) => ({ memberId, name, centerId, centerName })),
+  };
+  return { activeRef, centers, updates, preview };
+}
+
+export function previewHouseholdCheckout(db: Firestore, uid: string, centerId: string, householdId: string) {
+  if (!validDocumentId(householdId)) fail(400, 'Choose a valid household.');
+  return db.runTransaction(async tx => {
+    const actor = await operator(tx, db, uid, centerId);
+    return (await householdCheckoutPlan(tx, db, uid, centerId, householdId, actor)).preview;
+  });
+}
+
+export function checkoutHouseholdAttendance(db: Firestore, uid: string, centerId: string, householdId: string, confirmation: unknown) {
+  if (!validDocumentId(householdId)) fail(400, 'Choose a valid household.');
+  if (typeof confirmation !== 'string' || !/^[0-9a-f]{64}$/.test(confirmation)) {
+    fail(400, 'Review and confirm the household checkout first.');
+  }
+  return db.runTransaction(async tx => {
+    const actor = await operator(tx, db, uid, centerId);
+    const auditRef = db.doc('auditLogs/household-checkout-' + confirmation);
+    const previous = (await tx.get(auditRef)).data();
+    if (previous) {
+      if (previous.actorId !== uid || previous.targetId !== householdId || previous.details?.centerId !== centerId
+        || previous.action !== 'evacuation_household_checkout') fail(409, checkoutChangedMessage, 'attendance_changed');
+      return { status: 'already_processed' as const, checkedOutCount: previous.details.peopleCount as number };
+    }
+    const { activeRef, centers, updates, preview } = await householdCheckoutPlan(tx, db, uid, centerId, householdId, actor);
+    if (preview.confirmation !== confirmation) fail(409, checkoutChangedMessage, 'attendance_changed');
+
+    const now = new Date();
+    for (const { ref, record, members } of updates) writeRecordCheckout(tx, ref, record, members, uid, now, true);
+    for (const { centerRef, occupied, count, lastRecordId } of centers.values()) {
+      const next = occupied - count;
+      tx.update(centerRef, { occupied: next, currentOccupancy: next, occupancyCount: next, lastAttendanceId: lastRecordId, updatedAt: now });
+    }
+    tx.update(activeRef, { ...activeAttendanceFields({}), lastAttendanceId: updates[updates.length - 1].ref.id, updatedAt: now });
+    const checkedOutCount = preview.members.length;
+    tx.create(auditRef, auditRecord({
+      actorId: uid, actorName: String(actor.profile.name ?? 'Official'), actorRole: actor.role,
+      actorBarangayId: actor.profile.barangayId ?? null, action: 'evacuation_household_checkout',
+      targetType: 'household', targetId: householdId, module: 'Evacuation Centers',
+      details: { centerId, peopleCount: checkedOutCount, recordIds: updates.map(({ ref }) => ref.id) },
+    }));
+    return { status: 'checked_out' as const, checkedOutCount };
+  });
+}
+
 export async function listCenterAttendance(db: Firestore, uid: string) {
   const profile = (await db.doc('users/' + uid).get()).data();
   if (!profile || profile.disabled || (!isMunicipalityAdmin(profile.role) && normalizeRole(profile.role) !== 'BARANGAY_OFFICIAL')) fail(403, 'Only authorized officials can view attendance.');
