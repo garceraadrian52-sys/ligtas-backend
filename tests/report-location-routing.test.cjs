@@ -1,8 +1,10 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { resolveReportBarangay } = require('../dist/services/reportBarangay');
-const { submitLocatedReport } = require('../dist/services/reportSubmission');
 const { reportStore } = require('./helpers/reportStore.cjs');
+// Audit formatting is shared with the API; keep its Firebase references local.
+require.cache[require.resolve('../dist/config/firebaseAdmin')] = { exports: { db: reportStore().db } };
+const { submitLocatedReport } = require('../dist/services/reportSubmission');
 const input = (extra = {}) => ({ id: 'outbox-job', ownerId: 'reporter', type: 'flood', location: 'Incident in Wawa', description: 'Water on road', latitude: 14.81329798, longitude: 120.90529689, waterLevel: 'Knee Deep', ...extra });
 
 test('coordinates resolve all nine barangays without using the resident address or location text', () => {
@@ -29,12 +31,49 @@ test('road report and mirror share the incident area and retries do not duplicat
   assert.equal(records.get('recordIdCounters/reports').lastIssued, 1);
   await assert.rejects(submitLocatedReport(db, 'boWawa', { ...body, ownerId: 'boWawa' }), e => e.status === 409);
 });
-test('BO submissions are auto-verified only within their assigned incident barangay', async () => {
+test('BO flood and road submissions auto-verify in any incident barangay using the server profile, including older client payloads', async () => {
   const { db, records } = reportStore();
   const own = await submitLocatedReport(db, 'boWawa', input({ id: 'own', ownerId: 'boWawa', official: true }));
   assert.equal(own.status, 'Verified'); assert.equal(records.get('reports/own').verifiedBy, 'boWawa');
-  const other = await submitLocatedReport(db, 'boBorol', input({ id: 'other', ownerId: 'boBorol', official: true }));
-  assert.equal(other.status, 'Pending'); assert.equal(other.barangayId, 'barangay_wawa'); assert.equal(records.get('reports/other').verifiedBy, undefined);
+  for (const [type, official] of [['flood',true], ['road',false], ['flood',undefined]]) {
+    const id = type + '-' + official;
+    const body = input({ id, type, ownerId: 'boBorol', official, role: 'RESIDENT', status: 'Pending', ...(type === 'road' ? { roadStatus: 'Passable' } : {}) });
+    const other = await submitLocatedReport(db, 'boBorol', body);
+    assert.equal(other.status, 'Verified'); assert.equal(other.barangayId, 'barangay_wawa');
+    const report = records.get('reports/' + id);
+    assert.equal(report.verifiedBy, 'boBorol'); assert.equal(report.reporterId, 'boBorol'); assert.equal(report.createdByRole, 'BARANGAY_OFFICIAL');
+    assert.equal(report.submittedByOfficial, true); assert.ok(report.verifiedAt); assert.equal(report.verifiedByName, 'boBorol');
+    if (type === 'road') { assert.equal(records.get('roadConditions/' + id).reportStatus, 'Verified'); assert.equal(records.get('roadConditions/' + id).status, 'Passable'); }
+    const audits = () => [...records.entries()].filter(([key, value]) => key.startsWith('auditLogs/') && value.targetId === id);
+    assert.equal(audits().length, 1); assert.equal(audits()[0][1].action, 'report_submitted_by_official');
+    assert.equal(audits()[0][1].actorId, 'boBorol'); assert.equal(audits()[0][1].details.status, 'Verified');
+    assert.equal((await submitLocatedReport(db, 'boBorol', body)).duplicate, true); assert.equal(audits().length, 1);
+    assert.equal(records.get('reports/' + id), report);
+  }
+  assert.equal(records.get('users/boBorol').barangayId, 'barangay_borol_1st');
+});
+
+test('an audit failure aborts official submission and its display counter atomically', async () => {
+  const { db, records } = reportStore();
+  const run = db.runTransaction.bind(db);
+  db.runTransaction = callback => run(tx => callback({ ...tx, create(ref, data) {
+    if (ref.path.startsWith('auditLogs/')) throw new Error('Audit unavailable');
+    tx.create(ref, data);
+  } }));
+  await assert.rejects(submitLocatedReport(db, 'boBorol', input({ ownerId: 'boBorol' })), /Audit unavailable/);
+  assert.equal(records.has('reports/outbox-job'), false);
+  assert.equal(records.has('recordIdCounters/reports'), false);
+});
+
+test('retrying a historical Pending BO report preserves its original status, ID and timestamps', async () => {
+  const { db, records } = reportStore();
+  const original = { reporterId: 'boBorol', status: 'Pending', verification: 'Pending', barangayId: 'barangay_wawa', displayId: 'RP-00060', createdAt: 'original-time' };
+  records.set('reports/old-bo', original);
+  const result = await submitLocatedReport(db, 'boBorol', input({ id: 'old-bo', ownerId: 'boBorol', official: true }));
+  assert.equal(result.duplicate, true); assert.equal(result.status, 'Pending');
+  assert.equal(records.get('reports/old-bo'), original);
+  assert.equal([...records.keys()].filter(key => key.startsWith('auditLogs/')).length, 0);
+  assert.equal(records.has('recordIdCounters/reports'), false);
 });
 test('invalid points, photo URLs, paths, owner IDs and disabled accounts cannot submit reports', async () => {
   const { db, records } = reportStore();

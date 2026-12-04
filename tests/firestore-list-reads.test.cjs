@@ -36,7 +36,7 @@ const db = {
         return { id, async get() { return { id, data: () => data }; } };
       },
       doc() {
-        const id = `report-${++reportId}`;
+        const id = name === 'reports' ? `report-${++reportId}` : `audit-${++auditId}`;
         return { id, path: `${name}/${id}` };
       },
     };
@@ -57,12 +57,12 @@ const db = {
         return { exists: false, data: () => undefined };
       },
       set(reference, data) { writes.push(['counter', reference, data]); },
-      create(reference, data) { writes.push(['report', reference, data]); },
+      create(reference, data) { writes.push(['create', reference, data]); },
     };
     const result = await callback(transaction);
     for (const [kind, reference, data] of writes) {
       if (kind === 'counter') reportDisplayId = data.lastIssued;
-      else records.reports.push({ id: reference.id, data });
+      else records[reference.path.split('/')[0]].push({ id: reference.id, data });
     }
     return result;
   },
@@ -130,6 +130,11 @@ test('report and audit writes invalidate cached lists', async () => {
     body: JSON.stringify({ type: 'flood', location: 'Wawa', description: 'Road flooding', latitude: 14.81329798, longitude: 120.90529689 }),
   });
   assert.equal(response.status, 201);
+  const submitted = (await response.json()).data;
+  const submissionAudits = records.auditLogs.filter(item => item.data.targetId === submitted.id);
+  assert.equal(submissionAudits.length, 1);
+  assert.equal(submissionAudits[0].data.action, 'report_submitted_by_official');
+  assert.equal(submissionAudits[0].data.details.status, 'Verified');
   assert.equal(reads.reports, 2);
 
   const reportList = await fetch(`${base}/reports`);

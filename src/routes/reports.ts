@@ -4,7 +4,8 @@ import { submitLocatedReport, ReportSubmissionError } from '../services/reportSu
 import { db } from '../config/firebaseAdmin';
 import { requireAuth, requireOfficial, type AuthenticatedRequest } from '../middleware/auth';
 import { isMunicipalityAdmin } from '../services/roles';
-import { logAction } from '../services/auditLog';
+import { logAction, logActionInTransaction, auditActor } from '../services/auditLog';
+import { invalidateFirestoreReadCache } from '../services/firestoreReadCache';
 import { invalidateReportReads, listReports } from '../services/reportReads';
 import { isActiveVerifiedReport } from '../services/reportAnalytics';
 import { respondToFirestoreResourceExhausted } from '../services/firestoreErrors';
@@ -17,7 +18,10 @@ router.param('id', (_req, res, next, id) => { if (!validDocumentId(id)) { res.st
 router.post('/submit', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const data = await submitLocatedReport(db, req.user!.uid, req.body);
-    if (!data.duplicate) invalidateReportReads();
+    if (!data.duplicate) {
+      invalidateReportReads();
+      invalidateFirestoreReadCache('auditLogs:');
+    }
     res.status(data.duplicate ? 200 : 201).json({ data });
   } catch (error) {
     if (error instanceof ReportSubmissionError) { res.status(error.status).json({ error: error.message }); return; }
@@ -197,7 +201,7 @@ router.post('/', async (req: AuthenticatedRequest, res) => {
   try { incidentBarangay = resolveReportBarangay(latitude, longitude); }
   catch (error) { if (error instanceof ReportLocationError) return res.status(400).json({ error: error.message }); throw error; }
   const targetBarangayId = incidentBarangay.id;
-  const autoVerified = isMunicipalityAdmin(req.user!.role) || req.user!.barangayId === targetBarangayId;
+  const autoVerified = isMunicipalityAdmin(req.user!.role) || req.user!.role === 'BARANGAY_OFFICIAL';
 
   try {
     if (targetBarangayId && !(await db.doc('barangays/' + targetBarangayId).get()).exists) return res.status(400).json({ error: 'Barangay does not exist.' });
@@ -233,20 +237,16 @@ router.post('/', async (req: AuthenticatedRequest, res) => {
     const displayId = await db.runTransaction(async (transaction) => {
       const displayId = await allocateDisplayId(transaction, db, 'reports');
       transaction.create(docRef, { ...baseData, displayId });
+      logActionInTransaction(transaction, {
+        ...auditActor(req.user!), action: 'report_submitted_by_official',
+        targetType: 'report', targetId: docRef.id,
+        details: { type, status: baseData.status, verification: baseData.verification, barangayId: targetBarangayId, displayId },
+      });
       return displayId;
     });
     invalidateReportReads();
 
-    await logAction({
-      actorId: req.user!.uid,
-      actorName: req.user!.name,
-      actorRole: req.user!.role,
-      actorEmail: req.user!.email, actorBarangayId: req.user!.barangayId,
-      action: 'report_submitted_by_official',
-      targetType: 'report',
-      targetId: docRef.id,
-      details: { type, location },
-    });
+    invalidateFirestoreReadCache('auditLogs:');
 
     res.status(201).json({ data: { id: docRef.id, ...baseData, displayId } });
   } catch (error) {
