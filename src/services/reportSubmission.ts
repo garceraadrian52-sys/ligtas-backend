@@ -3,6 +3,7 @@ import { normalizeRole } from './roles';
 import { allocateDisplayId } from './recordDisplayIds';
 import { resolveReportBarangay, ReportLocationError } from './reportBarangay';
 import { isInBalagtas } from './balagtasMonitoring';
+import { auditActor, auditRecord } from './auditLog';
 
 export class ReportSubmissionError extends Error { constructor(message: string, readonly status = 400) { super(message); } }
 function text(value: unknown, label: string, limit: number) {
@@ -45,7 +46,7 @@ export async function submitLocatedReport(db: Firestore, uid: string, input: any
     const areaDoc = await tx.get(db.doc('barangays/' + area.id));
     if (!areaDoc.exists) throw new ReportSubmissionError('The report barangay is unavailable. Contact your administrator.', 503);
     const displayId = await allocateDisplayId(tx, db, 'reports');
-    const verified = input.official === true && (role === 'LGU_ADMIN' || (role === 'BARANGAY_OFFICIAL' && profile.barangayId === area.id));
+    const verified = role === 'BARANGAY_OFFICIAL' || (role === 'LGU_ADMIN' && input.official === true);
     const status = verified ? 'Verified' : 'Pending';
     const now = FieldValue.serverTimestamp();
     const common = {
@@ -62,6 +63,11 @@ export async function submitLocatedReport(db: Firestore, uid: string, input: any
       ...common, ...details, roadConditionId: id, name: details.roadName ?? location, reason: details.cause ?? '',
       status: details.roadStatus ?? 'Not specified', reportStatus: status, source: verified ? 'official_report' : 'resident_report',
     });
+    if (verified) tx.create(db.collection('auditLogs').doc(), auditRecord({
+      ...auditActor({ uid, name: common.reporterName, role, barangayId: profile.barangayId }),
+      action: 'report_submitted_by_official', targetType: 'report', targetId: id,
+      details: { type: input.type, status, verification: status, barangayId: area.id, displayId },
+    }));
     return { id, displayId, barangayId: area.id, barangayName: area.name, status, duplicate: false };
   });
 }
