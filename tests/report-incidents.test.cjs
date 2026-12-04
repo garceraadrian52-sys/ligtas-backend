@@ -28,14 +28,31 @@ const base = { type: 'flood', status: 'Pending', verification: 'Pending', priori
 const reset = (extra = {}) => { documents = new Map(['a', 'b', 'c'].map(id => ['reports/' + id, { ...base, ...extra }])); };
 const audit = action => [...documents.values()].filter(record => record.action === action);
 
-test('suggestions require type, distance and actual submission time and preserve critical pending reports', () => {
+test('flood suggestions match active coverage within actor scope, independent of report age', () => {
   const a = { ...base, id: 'a' };
   const candidates = [{ ...base, id: 'b' }, { ...base, id: 'road', type: 'road' }, { ...base, id: 'far', latitude: 14.9 }, { ...base, id: 'old', createdAt: new Date('2026-11-20') }, { ...base, id: 'no-time', createdAt: null }, { ...base, id: 'foreign', barangayId: 'santol' }, { ...base, id: 'member', incidentId: 'other' }, { ...base, id: 'rejected', status: 'Rejected' }];
-  assert.deepEqual(suggestRelatedReports(a, candidates, bo).map(item => item.id), ['b']);
-  assert.deepEqual(suggestRelatedReports(a, candidates, admin).map(item => item.id), ['b', 'foreign']);
+  assert.deepEqual(suggestRelatedReports(a, candidates, bo).map(item => item.id), ['b', 'member', 'old', 'no-time']);
+  assert.deepEqual(suggestRelatedReports(a, candidates, admin).map(item => item.id), ['b', 'foreign', 'member', 'old', 'no-time']);
+  assert.equal(suggestRelatedReports(a, candidates, bo).find(item => item.id === 'member').canGroup, false);
   assert.equal(a.status, 'Pending'); assert.equal(a.priority, 'Critical');
   assert.equal(relatedReportDistance(a, { ...base, createdAt: new Date(base.createdAt.getTime() + 6 * 3600000) }), 0);
   assert.equal(relatedReportDistance(a, { ...base, createdAt: new Date(base.createdAt.getTime() + 6 * 3600000 + 1) }), null);
+});
+
+test('verified BO reports can appear as related evidence without becoming selectable by other BOs', () => {
+  const path = [[14.8187, 120.9054], [14.822, 120.9054]];
+  const anchor = { ...base, id: 'a', path };
+  const official = { ...base, id: 'official', latitude: 14.822, longitude: 120.9054, path: [[14.822, 120.9054], [14.823, 120.9054]], submittedByOfficial: true, status: 'Verified', verification: 'Verified' };
+  assert.equal(suggestRelatedReports(anchor, [official], bo)[0].canGroup, false);
+  assert.equal(suggestRelatedReports(anchor, [official], admin)[0].canGroup, true);
+});
+
+test('manual grouping rejects unrelated flood extents before making any writes', async () => {
+  reset({ path: [[14.8187, 120.9054], [14.819, 120.9054]] });
+  documents.set('reports/b', { ...base, path: [[14.822, 120.9054], [14.823, 120.9054]] });
+  await assert.rejects(changeReportIncident(admin, 'a', { reportIds: ['a', 'b'] }), /overlapping or connected/);
+  assert.equal(documents.get('reports/a').status, 'Pending');
+  assert.equal(audit('reports_grouped').length, 0);
 });
 test('BO verification/grouping atomically preserves originals, evidence, mirrors and records audits once', async () => {
   reset(); documents.set('reports/b', { ...base, roadConditionId: 'b' }); documents.set('roadConditions/b', { status: 'LIMITED', reportStatus: 'Pending' });

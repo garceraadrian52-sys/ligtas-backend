@@ -1,10 +1,12 @@
-import { newestReportFirst } from './reportOrder';
+import { newestReportFirst, reportSubmissionMillis } from './reportOrder';
 import { db } from '../config/firebaseAdmin';
 import { isMunicipalityAdmin } from './roles';
 import { validDocumentId } from './inputValidation';
 import { recordedMillis, reportStatus } from './reportAnalytics';
 import { auditActor, logActionInTransaction } from './auditLog';
 import { invalidateReportReads } from './reportReads';
+import { consolidateFloodCoverage, floodCoordinate, inactiveFloodReport, savedFloodPaths } from './floodCoverage';
+import { isInBalagtas } from './balagtasMonitoring';
 
 type Actor = { uid: string; name: string; role: string; barangayId: string | null };
 type RecordData = Record<string, any>;
@@ -18,8 +20,17 @@ export function assertReportAccess(actor: Actor, report: RecordData) {
 }
 const reportType = (record: RecordData) => String(record.type || record.reportType || '').toLowerCase();
 function groupable(record: RecordData) {
-  const statuses = [record.status, record.verification, record.reportStatus].map(value => String(value || '').toLowerCase());
-  return !statuses.some(status => ['resolved', 'rejected', 'denied', 'invalid'].includes(status)) && ['Pending', 'Verified'].includes(reportStatus(record));
+  return !inactiveFloodReport(record) && ['Pending', 'Verified'].includes(reportStatus(record));
+}
+
+function floodGroups(records: RecordData[]) {
+  return consolidateFloodCoverage(records.map(record => {
+    const position = floodCoordinate(record);
+    const inside = !position || isInBalagtas({ latitude: position[0], longitude: position[1] });
+    const paths = inside ? savedFloodPaths(record, isInBalagtas) : [];
+    return { record, id: String(record.id), position: inside ? position ?? paths[0]?.[0] ?? null : null, paths,
+      roadId: record.matchedRoadId ?? record.selectedRoadId, createdAt: reportSubmissionMillis(record) };
+  }), false);
 }
 function point(record: RecordData): number[] | null {
   const source = record.locationPoint || record.coordinates || record;
@@ -41,6 +52,17 @@ export function relatedReportDistance(base: RecordData, candidate: RecordData): 
 }
 export function suggestRelatedReports(base: RecordData, candidates: RecordData[], actor: Actor) {
   assertReportAccess(actor, base);
+  if (reportType(base) === 'flood') {
+    if (!groupable(base)) return [];
+    const admin = isMunicipalityAdmin(actor.role);
+    const eligible = candidates.filter(item => item.id !== base.id && reportType(item) === 'flood' && groupable(item)
+      && (admin || item.barangayId === actor.barangayId));
+    const related = floodGroups([base, ...eligible]).find(group => group.members.some(member => member.id === base.id));
+    return (related?.members ?? []).filter(member => member.id !== base.id).slice(0, 30).map(({ record }) => ({
+      ...record, id: String(record.id), canGroup: (!record.incidentId || record.incidentId === base.incidentId)
+        && (admin || (!record.submittedByOfficial && !base.submittedByOfficial && !base.incidentId)),
+    }));
+  }
   return candidates.filter(item => item.id !== base.id && !item.incidentId && !item.submittedByOfficial && groupable(item))
     .flatMap(item => {
       if (!isMunicipalityAdmin(actor.role) && item.barangayId !== actor.barangayId) return [];
@@ -94,6 +116,10 @@ export async function changeReportIncident(actor: Actor, anchorId: string, input
       return record;
     });
     if (operation === 'group' && previous && [...previousIds].sort().join('|') === [...nextIds].sort().join('|')) return { id: incidentRef.id, ...previous };
+    if (operation === 'group' && reportType(anchor) === 'flood'
+      && floodGroups(records.filter(record => nextIds.includes(record.id))).length !== 1) {
+      throw new IncidentError('Select flood reports with overlapping or connected affected coverage, or matching point locations.');
+    }
     const mirrors = await Promise.all(records.map(record => record.roadConditionId ? tx.get(db.doc('roadConditions/' + record.roadConditionId)) : null));
     const now = new Date();
     const metadata = { incidentId: operation === 'ungroup' ? null : incidentRef.id, incidentReportCount: nextIds.length, incidentReportIds: nextIds };
