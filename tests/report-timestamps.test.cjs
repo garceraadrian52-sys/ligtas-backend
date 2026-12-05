@@ -2,9 +2,9 @@ const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const express = require('express');
 let saved, writes = 0, audits = 0;
-let actor = { role: 'BARANGAY_OFFICIAL', uid: 'tester', name: 'Tester', barangayId: 'borol_1st' };
+let actor = { role: 'BARANGAY_OFFICIAL', uid: 'tester', name: 'Tester', barangayId: 'barangay_borol_1st' };
 const reference = { id: 'test', get: async () => ({ id: 'test', data: () => saved }) };
-const db = { doc: () => reference, runTransaction: async callback => callback({ get: async () => ({ exists: true, data: () => ({barangayId:'borol_1st',...saved}) }), update: (_ref, updates) => { writes++; saved = { ...saved, ...updates }; } }) };
+const db = { doc: () => reference, runTransaction: async callback => callback({ get: async () => ({ exists: true, data: () => ({barangayId:'barangay_borol_1st',latitude:14.82582422,longitude:120.90624966,...saved}) }), update: (_ref, updates) => { writes++; saved = { ...saved, ...updates }; } }) };
 require.cache[require.resolve('../dist/config/firebaseAdmin')] = { exports: { db } };
 require.cache[require.resolve('../dist/middleware/auth')] = { exports: { requireAuth(req, res, next) { req.user = actor; next(); }, requireOfficial(req, res, next) { next(); } } };
 require.cache[require.resolve('../dist/services/auditLog')] = { exports: { logAction: async () => { audits++; } } };
@@ -47,7 +47,7 @@ test('unreviewed reports cannot acquire a resolution event',async()=>{
 test('Residents, unassigned and foreign officials cannot change report decisions',async()=>{
   const original=actor;
   try {
-    for(const next of [{role:'RESIDENT',barangayId:'borol_1st'},{role:'BARANGAY_OFFICIAL',barangayId:null},{role:'BARANGAY_OFFICIAL',barangayId:'wawa'}]) {
+    for(const next of [{role:'RESIDENT',barangayId:'barangay_borol_1st'},{role:'BARANGAY_OFFICIAL',barangayId:null},{role:'BARANGAY_OFFICIAL',barangayId:'wawa'}]) {
       actor={...original,...next};saved={status:'Pending',verification:'Pending'};
       const before=writes;
       for(const status of ['Verified','Rejected','Pending'])assert.equal((await update(status)).status,403);
@@ -57,8 +57,8 @@ test('Residents, unassigned and foreign officials cannot change report decisions
   } finally {actor=original;}
 });
 
-test('LGU administrators can verify directly without a barangay assignment',async()=>{
- const original=actor;try {actor={...actor,role:'LGU_ADMIN',barangayId:null};saved={status:'Pending',verification:'Pending'};assert.equal((await update('Verified')).status,200);assert.equal(saved.status,'Verified');}finally{actor=original;}
+test('LGU administrators cannot set a report to verified',async()=>{
+ const original=actor;try {actor={...actor,role:'LGU_ADMIN',barangayId:null};saved={status:'Pending',verification:'Pending'};assert.equal((await update('Verified')).status,403);assert.equal(saved.status,'Pending');}finally{actor=original;}
 });
 
 test('individual report endpoints cannot leave an incident partially resolved or rejected', async () => {
@@ -69,8 +69,8 @@ test('individual report endpoints cannot leave an incident partially resolved or
     const previousWrites = writes;
     for (const status of ['Resolved', 'Rejected', 'Pending', 'Verified']) {
       const response = await update(status);
-      assert.equal(response.status, 409);
-      assert.match((await response.json()).error, /incident/);
+      assert.equal(response.status, ['Pending', 'Verified'].includes(status) ? 403 : 409);
+      if (response.status === 409) assert.match((await response.json()).error, /incident/);
     }
     assert.equal(writes, previousWrites); assert.equal(saved.status, 'Verified');
   } finally { actor = original; }

@@ -23,6 +23,7 @@ const actors = {
   bo2: { role: 'BARANGAY_OFFICIAL', barangayId: 'barangay_borol_1st' },
   other: { role: 'BARANGAY_OFFICIAL', barangayId: 'barangay_panginay' },
   admin: { role: 'LGU_ADMIN' }, superadmin: { role: 'SUPER_ADMIN' },
+  unassignedBo: { role: 'BARANGAY_OFFICIAL' },
   disabledBo: { role: 'BARANGAY_OFFICIAL', barangayId: 'barangay_borol_1st', disabled: true },
 };
 // Only token verification is mocked. The real API auth middleware still reads
@@ -78,9 +79,9 @@ function subscribe(uid, kind = 'official') {
     waits.add(check); check();
   }); } };
 }
-const request = async (uid, endpoint, method = 'GET', body) => {
+const request = async (uid, endpoint, method = 'GET', body, headers = {}) => {
   const response = await fetch(base + '/reports' + endpoint, {
-    method, headers: { ...(uid ? { Authorization: 'Bearer ' + uid } : {}), 'Content-Type': 'application/json' },
+    method, headers: { ...(uid ? { Authorization: 'Bearer ' + uid } : {}), 'Content-Type': 'application/json', ...headers },
     ...(body ? { body: JSON.stringify(body) } : {}),
   });
   return { status: response.status, ...(await response.json()) };
@@ -204,4 +205,61 @@ test('Panginay resident submissions in Borol 1st stay Pending and can only be re
   const stored = (await db.doc('reports/resident-reverse').get()).data();
   assert.equal(stored.verifiedBy, 'bo1'); assert.equal(stored.reporterId, 'residentOther');
   assert.equal((await db.doc('users/residentOther').get()).get('barangayId'), 'barangay_panginay');
+});
+
+test('municipal pending summaries are readable across assignments while verification and details follow the polygon', async () => {
+  const known = { latitude: 14.79272494, longitude: 120.89851665 };
+  const boundaries = require('../dist/config/barangayBoundaries.json');
+  const panginay = boundaries.features.find(feature => feature.properties.id === 'barangay_panginay');
+  const ring = panginay.geometry.type === 'Polygon' ? panginay.geometry.coordinates[0] : panginay.geometry.coordinates[0][0];
+  const [longitude, latitude] = ring[0];
+  const seed = { type: 'flood', status: 'Pending', verification: 'Pending', barangayId: 'barangay_borol_1st',
+    location: 'Borol 1st text label', description: 'Private incident details', reporterId: 'resident',
+    photoUrl: 'https://example.test/private.jpg', createdAt: new Date('2026-11-28') };
+  const points = { 'polygon-panginay': known, 'polygon-group': known, 'edge': {latitude,longitude},
+    'outside': {latitude: 14.6, longitude:120.9}, 'missing': {} };
+  await Promise.all(Object.entries(points).map(([id, point]) => db.doc('reports/' + id).set({...seed, ...point})));
+  invalidateReportReads();
+
+  for (const uid of ['bo1', 'other', 'unassignedBo', 'admin']) {
+    const queue = await request(uid, '/pending-queue');
+    assert.equal(queue.status, 200);
+    const row = queue.data.find(report => report.id === 'polygon-panginay');
+    assert.equal(row.incidentBarangayId, 'barangay_panginay');
+    assert.match(row.incidentBarangayName, /Panginay/);
+    assert.equal(row.canReview, uid === 'other');
+    assert.equal(row.photoUrl, ['other', 'admin'].includes(uid) ? seed.photoUrl : undefined);
+    if (uid === 'bo1') assert.match(row.reviewBlockReason, /Assigned to .*Panginay/);
+    for (const id of ['edge', 'outside', 'missing']) {
+      const unassigned = queue.data.find(report => report.id === id);
+      assert.equal(unassigned.incidentBarangayId, null);
+      assert.equal(unassigned.canReview, false);
+      assert.match(unassigned.reviewBlockReason, /Needs location review/);
+    }
+  }
+  assert.equal((await request('resident', '/pending-queue')).status, 403);
+  assert.equal((await request('disabledBo', '/pending-queue')).status, 403);
+  assert.equal((await request('bo1', '/polygon-panginay')).status, 403);
+  assert.equal((await request('other', '/polygon-panginay')).status, 200);
+  assert.equal((await request('bo1', '/polygon-panginay', 'PATCH', {status:'Verified'})).status, 403);
+  assert.equal((await request('other', '/edge', 'PATCH', {status:'Verified'})).status, 403);
+  assert.equal((await request('other', '/outside', 'PATCH', {status:'Verified'})).status, 403);
+  const group = { operation:'group', reportIds:['polygon-panginay','polygon-group'] };
+  const browser = { Origin:'https://example.test', 'Sec-Fetch-Mode':'cors' };
+  for (const uid of ['admin', 'superadmin', 'other']) {
+    assert.equal((await request(uid, '/polygon-panginay', 'PATCH', {status:'Verified'}, browser)).status, 403);
+    assert.equal((await request(uid, '/polygon-panginay/incident', 'POST', group, browser)).status, uid === 'other' ? 403 : 409);
+  }
+  assert.equal((await request('bo1', '/polygon-panginay/incident', 'POST', group)).status, 403);
+  assert.equal((await db.collection('auditLogs').where('targetId','==','polygon-panginay').get()).size, 0);
+  assert.equal((await request('other', '/polygon-panginay/incident', 'POST', group)).status, 200);
+  const verified = (await db.doc('reports/polygon-panginay').get()).data();
+  assert.equal(verified.verifiedBy, 'other');
+  assert.equal(verified.barangayId, 'barangay_panginay');
+  assert.equal((await request('admin', '/polygon-panginay/incident', 'POST', { operation:'resolve' }, browser)).status, 200);
+  assert.equal((await db.doc('reports/polygon-panginay').get()).get('verifiedBy'), 'other');
+
+  await db.doc('reports/reject-history').set({...seed, ...known, status:'Verified', verification:'Verified', verifiedBy:'old-bo'});
+  assert.equal((await request('admin', '/reject-history', 'PATCH', {status:'Rejected'}, browser)).status, 200);
+  assert.equal((await db.doc('reports/reject-history').get()).get('verifiedBy'), 'old-bo');
 });

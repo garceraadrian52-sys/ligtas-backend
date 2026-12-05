@@ -1,7 +1,7 @@
 const {test,beforeEach}=require('node:test'),assert=require('node:assert/strict');
 const {householdStore}=require('./helpers/householdStore.cjs');
 require.cache[require.resolve('../dist/config/firebaseAdmin')]={exports:{db:{}}};
-const {recordAttendance,checkoutCenterAttendance}=require('../dist/services/evacuationAttendance');
+const {recordAttendance,checkoutCenterAttendance,previewHouseholdCheckout,checkoutHouseholdAttendance}=require('../dist/services/evacuationAttendance');
 const {loadHouseholdAttendance}=require('../dist/services/householdAttendance');
 const {loadCenterAttendanceSummary}=require('../dist/services/centerAttendanceSummary');
 let store;
@@ -52,6 +52,32 @@ test('legacy single-center active indices remain compatible and acquire per-memb
  Object.assign(store.records.get('evacuationCenters/a'),{occupied:1,currentOccupancy:1,occupancyCount:1});
  await recordAttendance(store.db,'other-bo','b',body('two',['manual-maria']));await checkoutCenterAttendance(store.db,'bo','a','legacy',['head']);
  assert.equal(store.records.get('evacuationRecords/legacy').status,'checked_out');assert.equal(store.records.get('evacuationCenters/b').occupied,1);
+});
+test('household checkout resolves legacy stays using attendance evidence and decrements only those members', async () => {
+ const householdId = 'H-DELACRUZ';
+ const timestamp = new Date('2026-12-04T08:00:00Z');
+ const legacyIndex = {memberIds:['head'],evacuationCenterId:'a'};
+ store.records.set('activeEvacuations/'+householdId, legacyIndex);
+ store.records.set('evacuationRecords/legacy', {
+   householdId,memberIds:['head'],memberNames:['Juan'],peopleCount:1,status:'checked_in',
+   evacuationCenterId:'a',barangayId:'wawa',recordedAt:timestamp,
+ });
+ Object.assign(store.records.get('evacuationCenters/a'),{occupied:5,currentOccupancy:5,occupancyCount:5});
+ const preview = await previewHouseholdCheckout(store.db, 'bo', 'a', householdId);
+ assert.deepEqual(preview.members, [{memberId:'head',name:'Juan Dela Cruz',centerId:'a',centerName:'Center a'}]);
+ store.records.set('activeEvacuations/'+householdId, {...legacyIndex,householdId:'H-OTHER'});
+ await assert.rejects(checkoutHouseholdAttendance(store.db, 'bo', 'a', householdId, preview.confirmation), error => error.status === 409);
+ store.records.set('activeEvacuations/'+householdId, legacyIndex);
+ store.records.get('evacuationRecords/legacy').barangayId = 'other-municipality';
+ await assert.rejects(checkoutHouseholdAttendance(store.db, 'bo', 'a', householdId, preview.confirmation), error => error.status === 403);
+ assert.equal(store.records.get('evacuationCenters/a').occupied, 5);
+ store.records.get('evacuationRecords/legacy').barangayId = 'wawa';
+ const result = await checkoutHouseholdAttendance(store.db, 'bo', 'a', householdId, preview.confirmation);
+ assert.deepEqual(result, {status:'checked_out',checkedOutCount:1});
+ assert.equal(store.records.get('evacuationCenters/a').occupied, 4);
+ assert.equal(store.records.get('evacuationRecords/legacy').recordedAt, timestamp);
+ assert.equal(store.records.get('evacuationRecords/legacy').status, 'checked_out');
+ assert.deepEqual(store.records.get('activeEvacuations/'+householdId).memberIds, []);
 });
 test('center history remains accessible after the last member checks out and never changes occupancy',async()=>{
  await recordAttendance(store.db,'bo','a',body('one',['head','manual-maria']));
