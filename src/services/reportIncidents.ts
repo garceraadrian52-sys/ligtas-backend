@@ -5,8 +5,10 @@ import { validDocumentId } from './inputValidation';
 import { recordedMillis, reportStatus } from './reportAnalytics';
 import { auditActor, logActionInTransaction } from './auditLog';
 import { invalidateReportReads } from './reportReads';
-import { consolidateFloodCoverage, floodCoordinate, floodRoadName, inactiveFloodReport, savedFloodPaths } from './floodCoverage';
+import { consolidateFloodCoverage, floodCoordinate, floodRoadName, inactiveFloodReport } from './floodCoverage';
+import { floodReportGeometry } from './floodReportPaths';
 import { isInBalagtas } from './balagtasMonitoring';
+import { canReviewIncident, correctedReviewRouting, reportJurisdiction } from './reportBarangay';
 
 type Actor = { uid: string; name: string; role: string; barangayId: string | null };
 type RecordData = Record<string, any>;
@@ -15,8 +17,10 @@ export class IncidentError extends Error {
 }
 export function assertReportAccess(actor: Actor, report: RecordData) {
   if (isMunicipalityAdmin(actor.role)) return;
-  if (actor.role !== 'BARANGAY_OFFICIAL' || !actor.barangayId || actor.barangayId !== report.barangayId)
-    throw new IncidentError('Only the assigned Barangay Official or a municipality administrator can review this report.', 403);
+  const area = reportJurisdiction(report);
+  if (!area) throw new IncidentError('Needs location review / Unassigned. A municipality administrator must review the incident pin.', 403);
+  if (!canReviewIncident(actor, area))
+    throw new IncidentError('Only the Barangay Official assigned to ' + area.name + ' can verify this report.', 403);
 }
 const reportType = (record: RecordData) => String(record.type || record.reportType || '').toLowerCase();
 function groupable(record: RecordData) {
@@ -27,9 +31,9 @@ function floodGroups(records: RecordData[]) {
   return consolidateFloodCoverage(records.map(record => {
     const position = floodCoordinate(record);
     const inside = !position || isInBalagtas({ latitude: position[0], longitude: position[1] });
-    const paths = inside ? savedFloodPaths(record, isInBalagtas) : [];
-    return { record, id: String(record.id), position: inside ? position ?? paths[0]?.[0] ?? null : null, paths,
-      roadId: record.matchedRoadId ?? record.selectedRoadId, roadName: floodRoadName(record), createdAt: reportSubmissionMillis(record) };
+    const { paths, roadId, roadName } = floodReportGeometry(record);
+    return { record, id: String(record.id), position: (inside ? position : null) ?? paths[0]?.[0] ?? null, paths,
+      roadId, roadName: roadName ?? floodRoadName(record), createdAt: reportSubmissionMillis(record) };
   }), false);
 }
 function point(record: RecordData): number[] | null {
@@ -56,7 +60,7 @@ export function suggestRelatedReports(base: RecordData, candidates: RecordData[]
     if (!groupable(base)) return [];
     const admin = isMunicipalityAdmin(actor.role);
     const eligible = candidates.filter(item => item.id !== base.id && reportType(item) === 'flood' && groupable(item)
-      && (admin || item.barangayId === actor.barangayId));
+      && (admin || canReviewIncident(actor, reportJurisdiction(item))));
     const related = floodGroups([base, ...eligible]).find(group => group.members.some(member => member.id === base.id));
     return (related?.members ?? []).filter(member => member.id !== base.id).slice(0, 30).map(({ record }) => ({
       ...record, id: String(record.id), canGroup: (!record.incidentId || record.incidentId === base.incidentId)
@@ -65,7 +69,7 @@ export function suggestRelatedReports(base: RecordData, candidates: RecordData[]
   }
   return candidates.filter(item => item.id !== base.id && !item.incidentId && !item.submittedByOfficial && groupable(item))
     .flatMap(item => {
-      if (!isMunicipalityAdmin(actor.role) && item.barangayId !== actor.barangayId) return [];
+      if (!isMunicipalityAdmin(actor.role) && !canReviewIncident(actor, reportJurisdiction(item))) return [];
       const distanceMetres = relatedReportDistance(base, item);
       return distanceMetres === null ? [] : [{ ...item, id: String(item.id), distanceMetres }];
     }).sort(newestReportFirst).slice(0, 30);
@@ -112,7 +116,7 @@ export async function changeReportIncident(actor: Actor, anchorId: string, input
       if (!admin && record.submittedByOfficial) throw new IncidentError('Select resident reports for BO verification.', 403);
       if (record.incidentId && record.incidentId !== incidentRef.id) throw new IncidentError('A report already belongs to another incident. Ungroup it first.');
       if (nextIds.includes(record.id) && !groupable(record)) throw new IncidentError('Only pending or verified reports can be grouped.');
-      if (operation === 'group' && input.requireVerified === true && nextIds.includes(record.id) && reportStatus(record) !== 'Verified')
+      if (operation === 'group' && (admin || input.requireVerified === true) && nextIds.includes(record.id) && reportStatus(record) !== 'Verified')
         throw new IncidentError('Only verified reports can be managed together. Refresh and try again.');
       if (nextIds.includes(record.id) && reportType(record) !== reportType(anchor)) throw new IncidentError('Group reports of the same type.');
       return record;
@@ -129,7 +133,7 @@ export async function changeReportIncident(actor: Actor, anchorId: string, input
       const retained = nextIds.includes(record.id);
       const updates: RecordData = { ...(retained ? metadata : { incidentId: null, incidentReportCount: 0, incidentReportIds: [] }), updatedAt: now };
       if (retained && operation === 'group' && reportStatus(record) === 'Pending') {
-        Object.assign(updates, { status: 'Verified', verification: 'Verified', reviewedAt: now, reviewedBy: actor.uid, reviewedByName: actor.name, verifiedAt: now, verifiedBy: actor.uid, verifiedByName: actor.name, resolvedAt: null });
+        Object.assign(updates, correctedReviewRouting(record, reportJurisdiction(record)!, now), { status: 'Verified', verification: 'Verified', reviewedAt: now, reviewedBy: actor.uid, reviewedByName: actor.name, verifiedAt: now, verifiedBy: actor.uid, verifiedByName: actor.name, resolvedAt: null });
         logActionInTransaction(tx, { ...auditActor(actor), action: 'report_verified', targetType: 'report', targetId: record.id, details: { status: 'Verified' } });
       }
       if (retained && operation === 'resolve') {
@@ -143,7 +147,7 @@ export async function changeReportIncident(actor: Actor, anchorId: string, input
         tx.update(mirrors[index]!.ref, { ...mirrorUpdates, ...(status ? { reportStatus: status } : {}) });
       }
     });
-    const incident = { reportIds: nextIds, reportCount: nextIds.length, type: reportType(anchor), barangayIds: [...new Set(records.filter(record => nextIds.includes(record.id)).map(record => record.barangayId))],
+    const incident = { reportIds: nextIds, reportCount: nextIds.length, type: reportType(anchor), barangayIds: [...new Set(records.filter(record => nextIds.includes(record.id)).map(record => admin ? record.barangayId : reportJurisdiction(record)!.id))],
       status: operation === 'resolve' ? 'Resolved' : operation === 'ungroup' ? 'Ungrouped' : 'Verified', updatedAt: now, updatedBy: actor.uid,
       ...(operation === 'resolve' ? { resolvedAt: now, resolvedBy: actor.uid } : {}),
       ...(!previous ? { createdAt: now, createdBy: actor.uid } : {}) };

@@ -34,42 +34,74 @@ function loadAdapter(root, entry) {
   return load(path.join(root, entry));
 }
 
-test('vendored flood coverage contract matches the backend source', () => {
-  const canonical = source(path.join(__dirname, '../src/services/floodCoverage.ts'));
-  assert.equal(source(path.join(mobile, 'src/services/floodCoverage.ts')), canonical);
-  const generated = ts.transpileModule(canonical, { compilerOptions: {
-    target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.ESNext, newLine: ts.NewLineKind.LineFeed,
-  } }).outputText;
-  assert.equal(source(path.join(web, 'src/data/floodCoverage.js')), '// Generated from backend src/services/floodCoverage.ts.\n' + generated);
+const contracts = {
+  floodCoverage: 'backend src/services/floodCoverage.ts',
+  floodReportPaths: 'mobile src/services/floodReportPaths.ts',
+  reportRoadRouting: 'mobile src/services/reportRoadRouting.ts',
+};
+
+test('the published map adapters use the same coverage logic, road routing and road ways', () => {
+  for (const [name, generatorSource] of Object.entries(contracts)) {
+    const canonical = source(path.join(__dirname, '../src/services', name + '.ts'))
+      .replace("import { isInBalagtas as isPointInBalagtas } from './balagtasMonitoring';",
+        "import { isPointInBalagtas } from './balagtasBoundary';");
+    assert.equal(source(path.join(mobile, 'src/services', name + '.ts')), canonical);
+    const generated = ts.transpileModule(canonical, { compilerOptions: {
+      target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.ESNext, newLine: ts.NewLineKind.LineFeed,
+    } }).outputText;
+    assert.equal(source(path.join(web, 'src/data', name + '.js')), '// Generated from ' + generatorSource + '.\n' + generated);
+  }
+  const mobileRoads = loadAdapter(mobile, 'src/services/roadNetworkData.ts').ROAD_NETWORK;
+  assert.deepEqual(loadAdapter(web, 'src/data/roadNetworkData.js').ROAD_NETWORK, mobileRoads);
+  assert.deepEqual(loadAdapter(path.join(__dirname, '..'), 'src/services/roadNetworkData.ts').ROAD_NETWORK, mobileRoads);
 });
 
-test('actual mobile and web adapters produce identical coverage, ordering and severity for the same verified records', () => {
+test('the actual Mobile and Web adapters restore a connected three-report line and preserve gaps, points and status filters', () => {
   const { approvedRoadIssue } = loadAdapter(mobile, 'src/services/approvedRoadIssues.ts');
   const { withFloodGroups } = loadAdapter(mobile, 'src/services/floodOverlap.ts');
   const { monitoringRecords } = loadAdapter(web, 'src/data/monitoring.js');
   const { groupOverlappingFloodReports } = loadAdapter(web, 'src/data/floodOverlap.js');
-  const make = (id, start, end, createdAt, waterLevel, extra = {}) => ({ id, type: 'flood', location: 'Tennessee Street',
-    latitude: start, longitude: 120.9054, path: [[start, 120.9054], [end, 120.9054]], status: 'Verified', verification: 'Verified', createdAt, waterLevel, ...extra });
-  const reports = [make('a', 14.8187, 14.8189, 100, 'Chest Deep'), make('b', 14.819, 14.8188, 200, 'Knee Deep'),
-    make('c', 14.8189, 14.8192, 300, 'Waist Deep'), make('far', 14.82, 14.8202, 400, 'Knee Deep'),
-    make('old', 14.8187, 14.82, 500, 'Chest Deep', { status: 'Resolved' }),
-    make('point', 14.81871, 14.81871, 150, 'Knee Deep', { path: null, longitude: 120.905403 }),
-    make('point-2', 14.818701, 14.818701, 220, 'Ankle Deep', { path: null }),
-    make('pending', 14.8187, 14.8187, 600, 'Chest Deep', { path: null, status: 'Pending', verification: 'Pending' }),
-    make('different-road', 14.81871, 14.81871, 250, 'Waist Deep', { path: null, location: 'Texas Street' })];
-  const before = structuredClone(reports);
-  const mobileView = withFloodGroups({ roads: reports.map(r => approvedRoadIssue(r.id, r, 'Now')).filter(Boolean), centers: [], tab: 'roads', currentLocation: null });
+  const { ROAD_NETWORK } = loadAdapter(mobile, 'src/services/roadNetworkData.ts');
+  const road = ROAD_NETWORK.find(entry => entry.id === 'way/47677450');
+  const points = road.coordinates;
+  const extent = (id, from, to, createdAt, extra = {}) => ({
+    id, type: 'flood', location: road.name, selectedRoadId: road.id, ...points[from],
+    affectedStart: points[from], affectedEnd: points[to],
+    status: 'Verified', verification: 'Verified', createdAt, ...extra,
+  });
+  const reports = [
+    extent('saved-route', 0, 3, 100, { path: points.slice(0, 4) }),
+    extent('middle', 2, 6, 200, { waterLevel: 'Chest Deep' }),
+    extent('newest', 5, 8, 300),
+    extent('beyond-gap', 10, 11, 400),
+    extent('resolved', 0, 11, 500, { status: 'Resolved' }),
+    extent('pin', 12, 12, 600, { affectedStart: undefined, affectedEnd: undefined }),
+    extent('pending', 0, 3, 700, { status: 'Pending', verification: 'Pending' }),
+  ];
+  const original = structuredClone(reports);
+  const mobileView = withFloodGroups({
+    roads: reports.map(report => approvedRoadIssue(report.id, report, 'Now')).filter(Boolean),
+    centers: [], tab: 'roads', currentLocation: null,
+  });
   const webView = groupOverlappingFloodReports(monitoringRecords({ reports }));
-  assert.deepEqual(mobileView.floodGroups.map(group => ({ ids: group.reports.map(r => r.id), paths: group.paths, severity: group.highestWaterLevel, pin: group.position })),
-    webView.filter(r => r.overlapReports).map(group => ({ ids: group.overlapReports.map(r => r.id.replace('flood:', '')), paths: group.coveragePaths, severity: group.highestWaterLevel, pin: group.position })));
-  assert.deepEqual(mobileView.floodGroups.map(group => group.reports.map(r => r.id)), [['c', 'point-2', 'b', 'point', 'a']]);
-  assert(webView.some(item => item.id === 'flood:pending' && !item.overlapReports && !item.coveragePaths.length));
-  assert(!mobileView.roads.some(r => r.id === 'old'));
-  assert(!webView.some(r => r.id === 'flood:old'));
-  const updated = reports.map(report => report.id === 'c' ? { ...report, status: 'Resolved' } : report);
-  const remaining = groupOverlappingFloodReports(monitoringRecords({ reports: updated })).find(row => row.id === 'flood:point-2');
-  assert.deepEqual(remaining.overlapReports.map(row => row.id), ['flood:point-2', 'flood:b', 'flood:point', 'flood:a']);
-  assert.equal(remaining.coveragePaths.length, 1);
-  assert.equal(Math.max(...remaining.coveragePaths[0].map(point => point[0])), 14.819);
-  assert.deepEqual(reports, before);
+  const mobileGroups = mobileView.floodGroups.map(group => ({
+    ids: group.reports.map(report => report.id), paths: group.paths, severity: group.highestWaterLevel, pin: group.position,
+  }));
+  const webGroups = webView.filter(record => record.overlapReports).map(group => ({
+    ids: group.overlapReports.map(report => report.id.replace('flood:', '')),
+    paths: group.coveragePaths, severity: group.highestWaterLevel, pin: group.position,
+  }));
+  assert.deepEqual(mobileGroups, webGroups);
+  assert.equal(mobileGroups.length, 1);
+  assert.deepEqual(mobileGroups[0].ids, ['newest', 'middle', 'saved-route']);
+  assert.deepEqual(mobileGroups[0].paths, [points.slice(0, 9).reverse().map(point => [point.latitude, point.longitude])]);
+  assert.equal(mobileGroups[0].severity, 'Chest Deep');
+  assert(mobileView.roads.find(record => record.id === 'beyond-gap')?.segments.length);
+  assert(webView.find(record => record.id === 'flood:beyond-gap')?.coveragePaths.length);
+  assert.deepEqual(mobileView.roads.find(record => record.id === 'pin')?.segments, []);
+  assert.deepEqual(webView.find(record => record.id === 'flood:pin')?.coveragePaths, []);
+  assert(!mobileView.roads.some(record => ['pending', 'resolved'].includes(record.id)));
+  assert(!webView.some(record => record.id === 'flood:resolved'));
+  assert.deepEqual(webView.find(record => record.id === 'flood:pending')?.coveragePaths, []);
+  assert.deepEqual(reports, original);
 });

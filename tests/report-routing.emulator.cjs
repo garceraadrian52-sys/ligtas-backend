@@ -50,9 +50,10 @@ test('real routing puts a Borol resident report in Wawa verification and denies 
   const review = { verification: 'Verified', reviewedBy: 'wawa', verifiedBy: 'wawa', reviewedAt: serverTimestamp(), verifiedAt: serverTimestamp(), updatedAt: serverTimestamp() };
   batch.update(doc(wawa, 'reports/mobile-job'), { ...review, status: 'Verified' });
   batch.update(doc(wawa, 'roadConditions/mobile-job'), { ...review, reportStatus: 'Verified' });
-  await batch.commit();
-  assert.equal((await getDoc(doc(resident, 'reports/mobile-job'))).get('verification'), 'Verified');
-  assert.equal((await getDoc(doc(borol, 'roadConditions/mobile-job'))).get('verification'), 'Verified');
+  await assertFails(batch.commit());
+  assert.equal((await getDoc(doc(resident, 'reports/mobile-job'))).get('verification'), 'Pending');
+  assert.equal((await getDoc(doc(wawa, 'roadConditions/mobile-job'))).get('verification'), 'Pending');
+  await assertFails(getDoc(doc(borol, 'roadConditions/mobile-job')));
   assert.equal((await db.doc('users/resident').get()).get('barangayId'), 'barangay_borol_1st');
   assert.equal((await db.doc('recordIdCounters/reports').get()).get('lastIssued'), 1);
 });

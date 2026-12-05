@@ -22,16 +22,16 @@ const db = {
 };
 require.cache[require.resolve('../dist/config/firebaseAdmin')] = { exports: { db } };
 const { changeReportIncident, suggestRelatedReports, relatedReportDistance } = require('../dist/services/reportIncidents');
-const bo = { uid: 'bo', name: 'Assigned Official', role: 'BARANGAY_OFFICIAL', barangayId: 'wawa' };
+const bo = { uid: 'bo', name: 'Assigned Official', role: 'BARANGAY_OFFICIAL', barangayId: 'barangay_wawa' };
 const admin = { ...bo, uid: 'admin', role: 'LGU_ADMIN', barangayId: null };
-const base = { type: 'flood', status: 'Pending', verification: 'Pending', priority: 'Critical', barangayId: 'wawa', latitude: 14.81, longitude: 120.91, createdAt: new Date('2026-11-21T01:00:00Z'), photoUrl: 'https://example.org/evidence.jpg', description: 'Original evidence description' };
+const base = { type: 'flood', status: 'Pending', verification: 'Pending', priority: 'Critical', barangayId: 'barangay_wawa', latitude: 14.81329798, longitude: 120.90529689, createdAt: new Date('2026-11-21T01:00:00Z'), photoUrl: 'https://example.org/evidence.jpg', description: 'Original evidence description' };
 const reset = (extra = {}) => { documents = new Map(['a', 'b', 'c'].map(id => ['reports/' + id, { ...base, ...extra }])); };
 const audit = action => [...documents.values()].filter(record => record.action === action);
 
 test('flood suggestions match active coverage within actor scope, independent of report age', () => {
   const a = { ...base, id: 'a' };
   const candidates = [{ ...base, id: 'b' }, { ...base, id: 'road', type: 'road' }, { ...base, id: 'far', latitude: 14.9 }, { ...base, id: 'old', createdAt: new Date('2026-11-20') }, { ...base, id: 'no-time', createdAt: null }, { ...base, id: 'foreign', barangayId: 'santol' }, { ...base, id: 'member', incidentId: 'other' }, { ...base, id: 'rejected', status: 'Rejected' }];
-  assert.deepEqual(suggestRelatedReports(a, candidates, bo).map(item => item.id), ['b', 'member', 'old', 'no-time']);
+  assert.deepEqual(suggestRelatedReports(a, candidates, bo).map(item => item.id), ['b', 'foreign', 'member', 'old', 'no-time']);
   assert.deepEqual(suggestRelatedReports(a, candidates, admin).map(item => item.id), ['b', 'foreign', 'member', 'old', 'no-time']);
   assert.equal(suggestRelatedReports(a, candidates, bo).find(item => item.id === 'member').canGroup, false);
   assert.equal(a.status, 'Pending'); assert.equal(a.priority, 'Critical');
@@ -42,23 +42,23 @@ test('flood suggestions match active coverage within actor scope, independent of
 test('verified BO reports can appear as related evidence without becoming selectable by other BOs', () => {
   const path = [[14.8187, 120.9054], [14.822, 120.9054]];
   const anchor = { ...base, id: 'a', path };
-  const official = { ...base, id: 'official', latitude: 14.822, longitude: 120.9054, path: [[14.822, 120.9054], [14.823, 120.9054]], submittedByOfficial: true, status: 'Verified', verification: 'Verified' };
+  const official = { ...base, id: 'official', path: [[14.822, 120.9054], [14.823, 120.9054]], submittedByOfficial: true, status: 'Verified', verification: 'Verified' };
   assert.equal(suggestRelatedReports(anchor, [official], bo)[0].canGroup, false);
   assert.equal(suggestRelatedReports(anchor, [official], admin)[0].canGroup, true);
 });
 
 test('manual grouping rejects unrelated flood extents before making any writes', async () => {
-  reset({ path: [[14.8187, 120.9054], [14.819, 120.9054]] });
-  documents.set('reports/b', { ...base, path: [[14.822, 120.9054], [14.823, 120.9054]] });
+  reset({ status: 'Verified', verification: 'Verified', path: [[14.8187, 120.9054], [14.819, 120.9054]] });
+  documents.set('reports/b', { ...base, status: 'Verified', verification: 'Verified', path: [[14.822, 120.9054], [14.823, 120.9054]] });
   await assert.rejects(changeReportIncident(admin, 'a', { reportIds: ['a', 'b'] }), /overlapping or connected/);
-  assert.equal(documents.get('reports/a').status, 'Pending');
+  assert.equal(documents.get('reports/a').status, 'Verified');
   assert.equal(audit('reports_grouped').length, 0);
 });
 
 test('verified-only management rejects stale pending selections without performing verification', async () => {
   reset();
   documents.set('reports/a', { ...base, status: 'Verified', verification: 'Verified', verifiedAt: base.createdAt });
-  await assert.rejects(changeReportIncident(admin, 'a', { reportIds: ['a', 'b'], requireVerified: true }), { status: 409 });
+  await assert.rejects(changeReportIncident(admin, 'a', { reportIds: ['a', 'b'] }), { status: 409 });
   assert.equal(documents.get('reports/b').status, 'Pending');
   assert.equal(documents.get('reports/a').incidentId, undefined);
   assert.equal(audit('report_verified').length, 0);
@@ -89,7 +89,7 @@ test('BO scope, resident denial and invalid memberships roll back all writes', a
     reset(); await assert.rejects(changeReportIncident(actor, 'a', { reportIds: ['a', 'b'] }), { status: 403 });
     assert.equal(documents.get('reports/a').status, 'Pending');
   }
-  reset(); documents.set('reports/b', { ...base, barangayId: 'santol' });
+  reset(); documents.set('reports/b', { ...base, latitude: 14.79272494, longitude: 120.89851665 });
   await assert.rejects(changeReportIncident(bo, 'a', { reportIds: ['a', 'b'] }), { status: 403 });
   assert.equal(audit('report_verified').length, 0);
   await assert.rejects(changeReportIncident(admin, 'a', { reportIds: ['a', 'a'] }), { status: 400 });
@@ -99,7 +99,8 @@ test('BO scope, resident denial and invalid memberships roll back all writes', a
   assert.equal(documents.get('reports/a').status, 'Pending');
 });
 test('LGU can correct cross-barangay membership, ungroup and resolve with original verification dates', async () => {
-  reset(); documents.set('reports/b', { ...base, barangayId: 'santol' });
+  reset({ status: 'Verified', verification: 'Verified' });
+  documents.set('reports/b', { ...base, barangayId:'barangay_panginay', status:'Verified', verification:'Verified' });
   await changeReportIncident(admin, 'a', { reportIds: ['a', 'b'] });
   await assert.rejects(changeReportIncident(bo, 'a', { reportIds: ['a', 'b'] }), { status: 403 });
   await changeReportIncident(admin, 'a', { reportIds: ['a', 'c'] });
@@ -118,7 +119,7 @@ test('LGU can correct cross-barangay membership, ungroup and resolve with origin
   await assert.rejects(changeReportIncident(admin, 'a', { reportIds: ['a', 'c'] }), { status: 409 });
 });
 test('competing group requests cannot assign a report to two incidents', async () => {
-  reset();
+  reset({ status: 'Verified', verification: 'Verified' });
   const results = await Promise.allSettled([changeReportIncident(admin, 'a', { reportIds: ['a', 'b'] }), changeReportIncident(admin, 'c', { reportIds: ['c', 'b'] })]);
   assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
   assert.equal(results.filter(result => result.status === 'rejected').length, 1);

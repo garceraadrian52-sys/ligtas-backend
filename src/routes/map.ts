@@ -93,7 +93,11 @@ router.get('/monitoring', async (req: AuthenticatedRequest, res) => {
       return { id: report.id, location: report.location, description: report.description,
         status: report.status, verification: report.verification, latitude: report.latitude,
         incidentId: report.incidentId || null, incidentReportCount: report.incidentReportCount || 0, incidentReportIds: report.incidentReportIds || [],
-        priority: report.priority, createdAt: report.createdAt, longitude: report.longitude, locationPoint: report.locationPoint, coordinates: report.coordinates };
+        priority: report.priority, createdAt: report.createdAt, submittedAt: report.submittedAt,
+        longitude: report.longitude, locationPoint: report.locationPoint, coordinates: report.coordinates,
+        path: report.path, points: report.points, route: report.route, polyline: report.polyline,
+        affectedStart: report.affectedStart, affectedEnd: report.affectedEnd,
+        matchedRoadId: report.matchedRoadId, selectedRoadId: report.selectedRoadId, roadName: report.roadName, waterLevel: report.waterLevel };
     });
     res.json({
       data: {
