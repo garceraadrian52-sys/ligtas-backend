@@ -71,8 +71,8 @@ test('the actual Mobile and Web adapters restore a connected three-report line a
   });
   const reports = [
     extent('saved-route', 0, 3, 100, { path: points.slice(0, 4) }),
-    extent('middle', 2, 6, 200, { waterLevel: 'Chest Deep' }),
-    extent('newest', 5, 8, 300),
+    extent('middle', 3, 6, 200, { waterLevel: 'Chest Deep' }),
+    extent('newest', 6, 8, 300),
     extent('beyond-gap', 10, 11, 400),
     extent('resolved', 0, 11, 500, { status: 'Resolved' }),
     extent('pin', 12, 12, 600, { affectedStart: undefined, affectedEnd: undefined }),
@@ -103,5 +103,11 @@ test('the actual Mobile and Web adapters restore a connected three-report line a
   assert(!mobileView.roads.some(record => ['pending', 'resolved'].includes(record.id)));
   assert(!webView.some(record => record.id === 'flood:resolved'));
   assert.deepEqual(webView.find(record => record.id === 'flood:pending')?.coveragePaths, []);
+  const withoutBridge = reports.map(report => report.id === 'middle' ? { ...report, status: 'Resolved' } : report);
+  assert.equal(withFloodGroups({
+    roads: withoutBridge.map(report => approvedRoadIssue(report.id, report, 'Now')).filter(Boolean),
+    centers: [], tab: 'roads', currentLocation: null,
+  }).floodGroups.length, 0);
+  assert.equal(groupOverlappingFloodReports(monitoringRecords({ reports: withoutBridge })).filter(record => record.overlapReports).length, 0);
   assert.deepEqual(reports, original);
 });

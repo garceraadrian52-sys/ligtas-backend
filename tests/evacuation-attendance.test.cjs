@@ -128,6 +128,8 @@ test('authorized listings include cross-barangay center occupants without trusti
   await recordAttendance(store.db, 'bo', 'center', input());
   assert.equal((await listCenterAttendance(store.db, 'bo')).length, 1);
   assert.equal((await listCenterAttendance(store.db, 'outsider')).length, 0);
+  delete store.records.get('evacuationRecords/request-1').centerBarangayId;
+  assert.equal((await listCenterAttendance(store.db, 'bo')).length, 1);
   store.records.get('evacuationRecords/request-1').centerBarangayId = 'borol_2nd';
   assert.equal((await listCenterAttendance(store.db, 'outsider')).length, 0);
 });

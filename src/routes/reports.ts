@@ -120,16 +120,16 @@ router.get('/:id', async (req: AuthenticatedRequest, res) => {
 // PATCH /reports/:id — BO review and municipality lifecycle decisions
 router.patch('/:id', async (req: AuthenticatedRequest, res) => {
   const { status } = req.body ?? {};
-  const resolving = status === 'Resolved';
-  const municipalityAdmin = isMunicipalityAdmin(req.user!.role);
-  const verifies = status === 'Verified' || status === 'Pending';
-  if ((verifies && req.user!.role !== 'BARANGAY_OFFICIAL') || (!municipalityAdmin && isBrowserRequest(req)))
-    return res.status(403).json({ error: 'Report verification is available to assigned Barangay Officials in the mobile app.' });
-  if (resolving ? !municipalityAdmin : !municipalityAdmin && (req.user!.role !== 'BARANGAY_OFFICIAL' || !req.user!.barangayId)) {
-    return res.status(403).json({ error: resolving ? 'Only municipality administrators can mark a report as Resolved.' : 'Only a municipality administrator or the assigned Barangay Official can review reports.' });
-  }
   if (!['Pending', 'Verified', 'Rejected', 'Resolved'].includes(status)) {
     return res.status(400).json({ error: 'status must be Pending, Verified, Rejected, or Resolved.' });
+  }
+  const resolving = status === 'Resolved';
+  const municipalityAdmin = isMunicipalityAdmin(req.user!.role);
+  if (resolving && !municipalityAdmin) {
+    return res.status(403).json({ error: 'Only municipality administrators can mark a report as Resolved.' });
+  }
+  if (!resolving && (req.user!.role !== 'BARANGAY_OFFICIAL' || !req.user!.barangayId || isBrowserRequest(req))) {
+    return res.status(403).json({ error: 'Report review is available to assigned Barangay Officials in the mobile app.' });
   }
 
   try {
@@ -177,7 +177,7 @@ router.patch('/:id', async (req: AuthenticatedRequest, res) => {
         updates.verifiedAt = new Date();
       }
 
-      if (status === 'Pending' || (status === 'Rejected' && !municipalityAdmin)) {
+      if (status === 'Pending' || status === 'Rejected') {
         updates.verifiedBy = null; updates.verifiedByName = null; updates.verifiedAt = null;
       }
       if (status === 'Pending') {
