@@ -386,3 +386,94 @@ export async function listCenterAttendance(db: Firestore, uid: string) {
   })));
   return rows.map(row => ({...row, householdRoster:rosters.get(row.householdId) ?? null}));
 }
+
+function clearCenterStays(active: DocumentData) {
+  if (!Array.isArray(active.memberIds) || new Set(active.memberIds).size !== active.memberIds.length
+    || active.memberIds.some((id: unknown) => !validText(id, 150))) fail(409, checkoutReviewMessage);
+  return memberStays(active);
+}
+
+async function centerClearPlan(tx: Transaction, db: Firestore, uid: string, centerId: string,
+  actor: Awaited<ReturnType<typeof operator>>) {
+  const records = await tx.get(db.collection('evacuationRecords')
+    .where('evacuationCenterId', '==', centerId).where('status', '==', 'checked_in').limit(401));
+  const indexed = await tx.get(db.collection('activeEvacuations').where('centerIds', 'array-contains', centerId).limit(401));
+  const legacy = await tx.get(db.collection('activeEvacuations').where('evacuationCenterId', '==', centerId).limit(401));
+  if (records.size > 400 || indexed.size > 400 || legacy.size > 400) fail(409, 'This center exceeds the safe transaction size. Check out households separately.');
+  const active = new Map<string, { ref: DocumentReference; stays: ReturnType<typeof memberStays>; expected: Set<string> }>();
+  const indexedDocs = new Map([...indexed.docs, ...legacy.docs].map(doc => [doc.id, doc]));
+  for (const doc of indexedDocs.values()) active.set(doc.id, { ref: doc.ref, stays: clearCenterStays(doc.data()), expected: new Set() });
+  const updates: { ref: DocumentReference; record: DocumentData; members: string[] }[] = [];
+  const fingerprint: string[][] = [];
+  let memberCount = 0;
+  for (const snapshot of records.docs) {
+    const record = snapshot.data();
+    municipality(record);
+    if (!validDocumentId(record.householdId) || !Array.isArray(record.memberIds)
+      || record.memberIds.length !== record.peopleCount || new Set(record.memberIds).size !== record.memberIds.length) fail(409, checkoutReviewMessage);
+    if (!active.has(record.householdId)) {
+      const ref = db.doc('activeEvacuations/' + record.householdId);
+      const data = (await tx.get(ref)).data();
+      if (!data) fail(409, checkoutReviewMessage);
+      active.set(record.householdId, { ref, stays: clearCenterStays(data!), expected: new Set() });
+    }
+    const householdActive = active.get(record.householdId)!;
+    const members: string[] = record.memberIds.filter((id: string) => !Object.prototype.hasOwnProperty.call(record.memberCheckouts ?? {}, id));
+    if (!members.length) fail(409, checkoutReviewMessage);
+    for (const id of members) {
+      const stay = householdActive.stays[id];
+      if (!validText(id, 150) || !stay || stay.centerId !== centerId || (stay.recordId && stay.recordId !== snapshot.id)
+        || householdActive.expected.has(id)) fail(409, checkoutReviewMessage);
+      householdActive.expected.add(id);
+      fingerprint.push([record.householdId, id, snapshot.id]);
+    }
+    memberCount += members.length;
+    updates.push({ ref: snapshot.ref, record, members });
+  }
+  for (const item of active.values()) {
+    const assigned = Object.keys(item.stays).filter(id => item.stays[id].centerId === centerId);
+    if (assigned.length !== item.expected.size || assigned.some(id => !item.expected.has(id))) fail(409, checkoutReviewMessage);
+  }
+  const { occupied } = totals(actor.center);
+  if (occupied !== memberCount) fail(409, 'Center occupancy does not match active attendance. An administrator must reconcile it before clearing.');
+  if (updates.length + active.size + 2 > 450) fail(409, 'This center exceeds the safe transaction size. Check out households separately.');
+  fingerprint.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  const householdCount = [...active.values()].filter(item => item.expected.size > 0).length;
+  const confirmation = createHash('sha256').update(JSON.stringify({ uid, centerId, occupied, fingerprint })).digest('hex');
+  return { updates, active, preview: { centerId, centerName: String(actor.center.name ?? 'Evacuation Center'), householdCount, memberCount, confirmation } };
+}
+
+export function previewClearCenter(db: Firestore, uid: string, centerId: string) {
+  return db.runTransaction(async tx => {
+    const actor = await operator(tx, db, uid, centerId);
+    return (await centerClearPlan(tx, db, uid, centerId, actor)).preview;
+  });
+}
+
+export function clearEvacuationCenter(db: Firestore, uid: string, centerId: string, confirmation: unknown) {
+  if (typeof confirmation !== 'string' || !/^[0-9a-f]{64}$/.test(confirmation)) fail(400, 'Review and confirm the center checkout first.');
+  return db.runTransaction(async tx => {
+    const actor = await operator(tx, db, uid, centerId);
+    const auditRef = db.doc('auditLogs/center-clear-' + confirmation);
+    const previous = (await tx.get(auditRef)).data();
+    if (previous) {
+      if (previous.actorId !== uid || previous.targetId !== centerId || previous.action !== 'evacuation_center_clear') fail(409, checkoutChangedMessage);
+      return { status: 'already_processed' as const, checkedOutCount: previous.details.peopleCount, householdCount: previous.details.householdCount };
+    }
+    const plan = await centerClearPlan(tx, db, uid, centerId, actor);
+    if (plan.preview.confirmation !== confirmation) fail(409, 'Center attendance changed. Review the updated totals before clearing.', 'attendance_changed');
+    const now = new Date();
+    for (const update of plan.updates) writeRecordCheckout(tx, update.ref, update.record, update.members, uid, now, true);
+    for (const item of plan.active.values()) {
+      if (!item.expected.size) continue;
+      const remaining = Object.fromEntries(Object.entries(item.stays).filter(([, stay]) => stay.centerId !== centerId));
+      tx.update(item.ref, { ...activeAttendanceFields(remaining), lastAttendanceId: auditRef.id, updatedAt: now });
+    }
+    tx.update(actor.centerRef, { occupied: 0, currentOccupancy: 0, occupancyCount: 0, lastAttendanceId: auditRef.id, updatedAt: now });
+    tx.create(auditRef, auditRecord({ actorId: uid, actorName: String(actor.profile.name ?? 'Official'), actorRole: actor.role,
+      actorBarangayId: actor.profile.barangayId ?? null, action: 'evacuation_center_clear', targetType: 'evacuationCenter', targetId: centerId,
+      module: 'Evacuation Centers', details: { centerId, householdCount: plan.preview.householdCount, peopleCount: plan.preview.memberCount,
+        recordIds: plan.updates.map(update => update.ref.id) } }));
+    return { status: 'checked_out' as const, checkedOutCount: plan.preview.memberCount, householdCount: plan.preview.householdCount };
+  });
+}

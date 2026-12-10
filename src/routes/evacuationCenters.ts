@@ -13,7 +13,7 @@ import { logActionInTransaction } from '../services/auditLog';
 import { invalidateFirestoreReadCache } from '../services/firestoreReadCache';
 import {
   AttendanceError, attendanceHousehold, recordAttendance, checkoutCenterAttendance, listCenterAttendance,
-  previewHouseholdCheckout, checkoutHouseholdAttendance,
+  previewHouseholdCheckout, checkoutHouseholdAttendance, previewClearCenter, clearEvacuationCenter,
 } from '../services/evacuationAttendance';
 const router = Router();
 router.use(requireAuth, requireOfficial);
@@ -42,6 +42,15 @@ router.post('/:id/attendance/households/:householdId/checkout', (req: Authentica
     if (data.status === 'checked_out') invalidateFirestoreReadCache('auditLogs:');
     return data;
   }));
+router.get('/:id/attendance/clear', (req: AuthenticatedRequest, res) => {
+  res.set('Cache-Control', 'no-store');
+  return attendanceOperation(res, () => previewClearCenter(db, req.user!.uid, String(req.params.id)));
+});
+router.post('/:id/attendance/clear', (req: AuthenticatedRequest, res) => attendanceOperation(res, async () => {
+  const result = await clearEvacuationCenter(db, req.user!.uid, String(req.params.id), req.body?.confirmation);
+  invalidateFirestoreReadCache('auditLogs:');
+  return result;
+}));
 router.post('/:id/attendance/:recordId/checkout', (req: AuthenticatedRequest, res) =>
   attendanceOperation(res, () => checkoutCenterAttendance(db, req.user!.uid, String(req.params.id), String(req.params.recordId), req.body?.memberIds)));
 
