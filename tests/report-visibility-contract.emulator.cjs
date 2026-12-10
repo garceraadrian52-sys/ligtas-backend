@@ -248,6 +248,7 @@ test('municipal pending summaries are readable across assignments while verifica
   const browser = { Origin:'https://example.test', 'Sec-Fetch-Mode':'cors' };
   for (const uid of ['admin', 'superadmin', 'other']) {
     assert.equal((await request(uid, '/polygon-panginay', 'PATCH', {status:'Verified'}, browser)).status, 403);
+    assert.equal((await request(uid, '/polygon-panginay', 'PATCH', {status:'Rejected'}, browser)).status, 403);
     assert.equal((await request(uid, '/polygon-panginay/incident', 'POST', group, browser)).status, uid === 'other' ? 403 : 409);
   }
   assert.equal((await request('bo1', '/polygon-panginay/incident', 'POST', group)).status, 403);
@@ -260,6 +261,10 @@ test('municipal pending summaries are readable across assignments while verifica
   assert.equal((await db.doc('reports/polygon-panginay').get()).get('verifiedBy'), 'other');
 
   await db.doc('reports/reject-history').set({...seed, ...known, status:'Verified', verification:'Verified', verifiedBy:'old-bo'});
-  assert.equal((await request('admin', '/reject-history', 'PATCH', {status:'Rejected'}, browser)).status, 200);
+  for (const uid of ['admin', 'superadmin']) {
+    assert.equal((await request(uid, '/reject-history', 'PATCH', {status:'Rejected'})).status, 403);
+  }
+  assert.equal((await db.doc('reports/reject-history').get()).get('status'), 'Verified');
   assert.equal((await db.doc('reports/reject-history').get()).get('verifiedBy'), 'old-bo');
+  assert.equal((await db.collection('auditLogs').where('targetId','==','reject-history').get()).size, 0);
 });

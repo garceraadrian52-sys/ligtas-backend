@@ -7,6 +7,7 @@ import { isMunicipalityAdmin } from '../services/roles';
 import { listReports } from '../services/reportReads';
 import { respondToFirestoreResourceExhausted } from '../services/firestoreErrors';
 import { isInBalagtas } from '../services/balagtasMonitoring';
+import { readCenterOccupancies } from '../services/evacuationOccupancy';
 
 const router = Router();
 router.use(requireAuth, requireOfficial);
@@ -84,7 +85,8 @@ router.get('/monitoring', async (req: AuthenticatedRequest, res) => {
 
     const centersRef = db.collection('evacuationCenters');
     const centersQuery = isLguAdmin ? centersRef : centersRef.where('barangayId', '==', barangayId);
-    const centersSnapshot = await centersQuery.get();
+    const [centersSnapshot, occupancy] = await Promise.all([centersQuery.get(), readCenterOccupancies(db).catch(() => [])]);
+    const catalog = new Map(occupancy.map(({ id, ...status }) => [id, status]));
 
     const reports = await listReports(isLguAdmin ? null : barangayId);
     const floodReports = reports.filter(report => {
@@ -104,7 +106,8 @@ router.get('/monitoring', async (req: AuthenticatedRequest, res) => {
         ...(req.query.includeReports === '1' ? { reports } : {}),
         floodReports,
         roadConditions: roadsSnapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() })).filter(item => !isResolvedReport(item)),
-        evacuationCenters: centersSnapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() })),
+        evacuationCenters: centersSnapshot.docs.map(doc => ({ ...doc.data(), id: doc.id,
+          occupancySummary: catalog.get(doc.id) ?? { confirmed: null, available: null, state: 'unknown' } })),
       },
     });
   } catch (error) {

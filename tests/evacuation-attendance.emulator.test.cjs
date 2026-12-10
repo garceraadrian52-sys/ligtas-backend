@@ -56,6 +56,39 @@ if (!host) {
   const seedSecondCenter = barangayId => db.doc('evacuationCenters/second').set({
     name: 'Second center', barangayId, capacity: 10, occupied: 0, currentOccupancy: 0, occupancyCount: 0, status: 'OPEN',
   });
+  for (const role of ['LGU_ADMIN', 'SUPER_ADMIN']) {
+    test(role + ' can use Web checkout across centers and Mobile receives the same aggregate counts', async () => {
+      await seedSecondCenter('borol_2nd');
+      await db.doc('users/web-operator').set({ role });
+      assert.equal((await call('/center/attendance','operator',input('first',['a', 'c']))).status,200);
+      assert.equal((await call('/second/attendance','outsider',input('second-stay',['b']))).status,200);
+      const getOccupancy = async uid => {
+        const response = await call('/occupancy', uid);
+        assert.equal(response.status, 200);
+        return (await response.json()).data;
+      };
+      const expected = [{id:'center',confirmed:2,available:8,state:'matched'},{id:'second',confirmed:1,available:9,state:'matched'}];
+      assert.deepEqual(await getOccupancy('resident'), expected);
+      assert.deepEqual(await getOccupancy('operator'), expected);
+      assert.deepEqual((await (await call('/', 'web-operator')).json()).data.map(({id, occupancySummary})=>({id,...occupancySummary})), expected);
+      assert.equal((await call('/occupancy', null)).status, 401);
+      assert.equal((await call('/occupancy', 'disabled')).status, 403);
+      const individual = await call('/center/attendance/first/checkout','web-operator',{memberIds:['c']});
+      assert.equal(individual.status,200);
+      assert.equal((await individual.json()).data.status,'partially_checked_out');
+      assert.equal((await getOccupancy('resident'))[0].confirmed,1);
+      const { data: preview } = await (await call(householdCheckoutPath,'web-operator')).json();
+      assert.deepEqual(preview.members.map(member=>[member.memberId,member.centerId]),[['a','center'],['b','second']]);
+      const outcome=await call(householdCheckoutPath,'web-operator',{confirmation:preview.confirmation});
+      assert.equal(outcome.status,200);
+      assert.equal((await outcome.json()).data.status,'checked_out');
+      assert.deepEqual((await getOccupancy('operator')).map(row=>[row.confirmed,row.available]),[[0,10],[0,10]]);
+      const first=(await db.doc('evacuationRecords/first').get()).data();
+      assert.deepEqual(first.memberIds,['a','c']);
+      assert.deepEqual(Object.keys(first.memberCheckouts).sort(),['a','c']);
+      assert.equal((await db.doc('evacuationRecords/second-stay').get()).get('status'),'checked_out');
+    });
+  }
   test('household checkout previews exact members, clears two authorized centers once, and keeps prior and new stays intact', async () => {
     await seedSecondCenter('borol_1st');
     await recordAttendance(db, 'operator', 'center', input('first', ['a', 'c']));
