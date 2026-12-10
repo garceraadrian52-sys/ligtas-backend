@@ -3,14 +3,14 @@ export type Coordinate = [number, number];
 type Point = { latitude: number; longitude: number };
 type RoadIdentity = { roadId?: string; roadName?: string };
 type Input = RoadIdentity & { id: string; position: Coordinate | null; paths: Coordinate[][]; createdAt?: number | null; waterLevel?: string };
-type Edge = RoadIdentity & { start: Coordinate; end: Coordinate; dx: number; dy: number; length: number; bounds: number[] };
+type Edge = RoadIdentity & { start: Coordinate; end: Coordinate; dx: number; dy: number; length: number; bounds: number[]; terminals: Coordinate[] };
 type Interval = [number, number];
 type CoveredInterval = { range: Interval; retained: Edge };
 
 const metres = 111320;
 const longitudeMetres = metres * Math.cos(14.82 * Math.PI / 180);
 const epsilon = 0.001; // 1 mm for arithmetic and serialization noise on the same geometry.
-const roadTolerance = 0.75; // Only for near-collinear segments with the same mapped road ID.
+const roadTolerance = 0.75; // The same mapped road only, applied laterally and never across an extent gap.
 const pointTolerance = 5; // Only on a known matching road.
 const coincidentPinTolerance = 1; // GPS rounding on otherwise unidentified pins.
 
@@ -66,14 +66,15 @@ function distance(a: Coordinate, b: Coordinate) {
   return Math.hypot((b[0] - a[0]) * metres, (b[1] - a[1]) * longitudeMetres);
 }
 
-function edge(start: Coordinate, end: Coordinate, { roadId, roadName }: RoadIdentity = {}): Edge {
+function edge(start: Coordinate, end: Coordinate, { roadId, roadName }: RoadIdentity = {}, terminals: Coordinate[] = []): Edge {
   const dx = (end[1] - start[1]) * longitudeMetres;
   const dy = (end[0] - start[0]) * metres;
-  return { start, end, dx, dy, length: Math.hypot(dx, dy), bounds: bounds([start, end]), roadId, roadName };
+  return { start, end, dx, dy, length: Math.hypot(dx, dy), bounds: bounds([start, end]), roadId, roadName, terminals };
 }
 
 function edges(input: Input) {
-  return input.paths.flatMap(path => path.slice(1).map((point, i) => edge(path[i], point, input)))
+  return input.paths.flatMap(path => path.slice(1).map((point, i) => edge(path[i], point, input,
+    [...(i === 0 ? [path[i]] : []), ...(i === path.length - 2 ? [point] : [])])))
     .filter(segment => segment.length > epsilon);
 }
 
@@ -145,21 +146,52 @@ function overlap(a: Edge, b: Edge): Interval | null {
   return separation(from) <= tolerance && separation(to) <= tolerance ? [from, to] : null;
 }
 
+function sameMappedRoad(a: Edge, b: Edge) {
+  return Boolean(a.roadId && a.roadId === b.roadId);
+}
+
+function terminalTouch(point: Coordinate, a: Edge, b: Edge) {
+  const mapped = sameMappedRoad(a, b);
+  if (!onExtent(point, b, mapped ? roadTolerance : epsilon)) return false;
+  if (mapped || distance(point, b.start) <= epsilon || distance(point, b.end) <= epsilon) return true;
+  // A surveyed same-road endpoint can meet the interior of another saved extent.
+  // With ambiguous topology, only collinear coverage is evidence of the same road.
+  const sameNamedWay = compareRoad(a, b) === 'same' && (!a.roadId || !b.roadId);
+  const parallel = Math.abs(a.dx * b.dy - a.dy * b.dx) <= 0.035 * a.length * b.length;
+  return sameNamedWay || parallel;
+}
+
 function connected(a: Edge, b: Edge) {
   if (!touchesBounds(a.bounds, b.bounds, roadTolerance)) return false;
   const road = compareRoad(a, b);
   if (road === 'different') return false;
   if (overlap(a, b)) return true;
-  if (road === 'same'
-    && ([a.start, a.end].some(point => onExtent(point, b, epsilon))
-      || [b.start, b.end].some(point => onExtent(point, a, epsilon)))) return true;
-  // Shared saved vertices connect bends or branches, never proximity across a gap.
-  return [a.start, a.end].some(point => [b.start, b.end].some(other => distance(point, other) <= epsilon));
+  return a.terminals.some(point => terminalTouch(point, a, b)) || b.terminals.some(point => terminalTouch(point, b, a))
+    || (sameMappedRoad(a, b) && [a.start, a.end].some(point => onExtent(point, b, epsilon)));
 }
 
 function uniqueCoverage(segments: Edge[]) {
+  // Move only a rounded terminal that actually projects onto a matching mapped
+  // extent. Never extend either segment longitudinally to bridge a gap.
+  const aligned = segments.map((segment, index) => {
+    const snap = (point: Coordinate) => {
+      if (!segment.terminals.includes(point)) return point;
+      let best = point, bestDistance = roadTolerance;
+      for (const [otherIndex, other] of segments.entries()) {
+        if (index === otherIndex || !sameMappedRoad(segment, other) || !terminalTouch(point, segment, other)
+          || overlap(segment, other)) continue;
+        const along = projectedDistance(point, other);
+        const atEnd = along <= epsilon || along >= other.length - epsilon;
+        if (atEnd && otherIndex > index) continue;
+        const candidate = pointAlong(other, along), delta = distance(point, candidate);
+        if (delta < bestDistance) { best = candidate; bestDistance = delta; }
+      }
+      return best;
+    };
+    return edge(snap(segment.start), snap(segment.end), segment);
+  }).filter(segment => segment.length > epsilon);
   const drawn: Edge[] = [];
-  for (const segment of segments) {
+  for (const segment of aligned) {
     const intervals: CoveredInterval[] = [];
     for (const other of drawn) {
       const range = overlap(segment, other);

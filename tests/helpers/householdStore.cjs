@@ -7,6 +7,7 @@ function householdStore() {
     let docs = [...records.keys()].filter(path => path.split('/').length === 2 && path.startsWith(query.collection + '/'))
       .filter(path => query.filters.every(([field, operator, value]) => operator === 'array-contains'
         ? records.get(path)[field]?.includes(value) : operator === 'in' ? value.includes(records.get(path)[field])
+        : operator === 'not-in' ? records.get(path)[field] != null && !value.includes(records.get(path)[field])
           : records.get(path)[field] === value)).map(snapshot);
     if (query.maximum != null) docs = docs.slice(0, query.maximum);
     return { docs, size: docs.length, empty: !docs.length };

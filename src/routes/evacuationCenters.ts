@@ -1,4 +1,5 @@
 import { loadCenterAttendanceSummary } from '../services/centerAttendanceSummary';
+import { invalidateOccupancy, readCenterOccupancies } from '../services/evacuationOccupancy';
 import { createHash } from 'node:crypto';
 import { resolveReportBarangay, ReportLocationError } from '../services/reportBarangay';
 import { Router } from 'express';
@@ -16,7 +17,16 @@ import {
   previewHouseholdCheckout, checkoutHouseholdAttendance, previewClearCenter, clearEvacuationCenter,
 } from '../services/evacuationAttendance';
 const router = Router();
-router.use(requireAuth, requireOfficial);
+router.use(requireAuth);
+router.get('/occupancy', async (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try { res.json({ data: await readCenterOccupancies(db) }); }
+  catch (error) {
+    if (respondToFirestoreResourceExhausted(res, error)) return;
+    res.status(503).json({ error: 'Occupancy could not be confirmed.' });
+  }
+});
+router.use(requireOfficial);
 
 async function attendanceOperation(res: any, run: () => Promise<unknown>) {
   try { res.json({ data: await run() }); }
@@ -31,7 +41,11 @@ router.get('/attendance', (req: AuthenticatedRequest, res) =>
 router.post('/:id/household', (req: AuthenticatedRequest, res) =>
   attendanceOperation(res, () => attendanceHousehold(db, req.user!.uid, String(req.params.id), req.body?.reference)));
 router.post('/:id/attendance', (req: AuthenticatedRequest, res) =>
-  attendanceOperation(res, () => recordAttendance(db, req.user!.uid, String(req.params.id), req.body)));
+  attendanceOperation(res, async () => {
+    const result = await recordAttendance(db, req.user!.uid, String(req.params.id), req.body);
+    invalidateOccupancy();
+    return result;
+  }));
 router.get('/:id/attendance/households/:householdId/checkout', (req: AuthenticatedRequest, res) => {
   res.set('Cache-Control', 'no-store');
   return attendanceOperation(res, () => previewHouseholdCheckout(db, req.user!.uid, String(req.params.id), String(req.params.householdId)));
@@ -39,7 +53,10 @@ router.get('/:id/attendance/households/:householdId/checkout', (req: Authenticat
 router.post('/:id/attendance/households/:householdId/checkout', (req: AuthenticatedRequest, res) =>
   attendanceOperation(res, async () => {
     const data = await checkoutHouseholdAttendance(db, req.user!.uid, String(req.params.id), String(req.params.householdId), req.body?.confirmation);
-    if (data.status === 'checked_out') invalidateFirestoreReadCache('auditLogs:');
+    if (data.status === 'checked_out') {
+      invalidateFirestoreReadCache('auditLogs:');
+      invalidateOccupancy();
+    }
     return data;
   }));
 router.get('/:id/attendance/clear', (req: AuthenticatedRequest, res) => {
@@ -52,7 +69,11 @@ router.post('/:id/attendance/clear', (req: AuthenticatedRequest, res) => attenda
   return result;
 }));
 router.post('/:id/attendance/:recordId/checkout', (req: AuthenticatedRequest, res) =>
-  attendanceOperation(res, () => checkoutCenterAttendance(db, req.user!.uid, String(req.params.id), String(req.params.recordId), req.body?.memberIds)));
+  attendanceOperation(res, async () => {
+    const result = await checkoutCenterAttendance(db, req.user!.uid, String(req.params.id), String(req.params.recordId), req.body?.memberIds);
+    if (result.status !== 'already_processed') invalidateOccupancy();
+    return result;
+  }));
 
 function timestampVersion(value: any): string | null {
   if (value === null || value === undefined) return null;
@@ -85,8 +106,10 @@ router.get('/', async (req: AuthenticatedRequest, res) => {
       ? centersRef
       : centersRef.where('barangayId', '==', req.user!.barangayId);
 
-    const snapshot = await query.get();
-    const centers = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
+    const [snapshot, occupancy] = await Promise.all([query.get(), readCenterOccupancies(db).catch(() => [])]);
+    const catalog = new Map(occupancy.map(({ id, ...status }) => [id, status]));
+    const centers = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id,
+      occupancySummary: catalog.get(doc.id) ?? { confirmed: null, available: null, state: 'unknown' } }));
     res.json({ data: centers });
   } catch (error) {
     console.error('List evacuation centers failed:', error);
@@ -205,6 +228,7 @@ router.post('/', async (req: AuthenticatedRequest, res) => {
       return displayId;
     });
     invalidateFirestoreReadCache('auditLogs:');
+    invalidateOccupancy();
     res.status(201).json({ data: { id: docRef.id, ...centerData, displayId } });
   } catch (error: any) {
     if (error.status === 409) return res.status(409).json({ error: error.message });
@@ -353,6 +377,7 @@ router.patch('/:id', async (req: AuthenticatedRequest, res) => {
     });
 
     if (result.changed) invalidateFirestoreReadCache('auditLogs:');
+    invalidateOccupancy();
     res.json({ data: result.center });
   } catch (error: any) {
     if (error?.statusCode) return res.status(error.statusCode).json({ error: error.message });

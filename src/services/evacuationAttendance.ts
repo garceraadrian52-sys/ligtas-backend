@@ -7,6 +7,7 @@ import { isMunicipalityAdmin, normalizeRole } from './roles';
 import { auditRecord } from './auditLog';
 import { memberStays, activeAttendanceFields, AttendanceError } from './memberAttendance';
 import { householdRoster } from './householdAttendance';
+import { isActiveAttendance } from './evacuationOccupancy';
 
 export { AttendanceError } from './memberAttendance';
 const fail = (status: number, message: string, code?: string): never => { throw new AttendanceError(status, message, code); };
@@ -344,18 +345,22 @@ export async function listCenterAttendance(db: Firestore, uid: string) {
   municipality(profile!);
   if (!isMunicipalityAdmin(profile!.role) && !localBarangays.has(canonical(profile!.barangayId))) fail(403, 'The barangay assignment could not be verified.');
   const records = db.collection('evacuationRecords');
-  const snapshots = isMunicipalityAdmin(profile!.role) ? [await records.get()] : await Promise.all([
-    records.where('centerBarangayId', '==', profile!.barangayId).get(),
-    records.where('barangayId', '==', profile!.barangayId).get(),
-  ]);
   const centers = await db.collection('evacuationCenters').get();
   const permitted = new Map(centers.docs.filter(item => {
     const data = item.data();
     try { municipality(data); return localBarangays.has(canonical(data.barangayId)); } catch { return false; }
   }).map(item => [item.id, item.data()]));
+  const assignedCenters = [...permitted].filter(([, center]) =>
+    canonical(center.barangayId) === canonical(profile!.barangayId)).map(([id]) => id);
+  const snapshots = isMunicipalityAdmin(profile!.role) ? [await records.get()] : await Promise.all([
+    records.where('barangayId', '==', profile!.barangayId).get(),
+    ...assignedCenters.map(id => records.where('evacuationCenterId', '==', id).get()),
+  ]);
   const unique = new Map(snapshots.flatMap(snapshot => snapshot.docs).map(item => [item.id, item]));
   const rows = [...unique.values()].flatMap(item => {
     const data = item.data();
+    const checkedOut = String(data.status).toLowerCase() === 'checked_out';
+    if (!checkedOut && !isActiveAttendance(data)) return [];
     if (!permitted.has(data.evacuationCenterId) || !localBarangays.has(canonical(data.barangayId))) return [];
     if (!isMunicipalityAdmin(profile!.role) && canonical(data.barangayId) !== canonical(profile!.barangayId)
       && canonical(permitted.get(data.evacuationCenterId)!.barangayId) !== canonical(profile!.barangayId)) return [];
@@ -366,23 +371,24 @@ export async function listCenterAttendance(db: Firestore, uid: string) {
       return typeof result === 'number' && Number.isFinite(result) ? result : null;
     };
     const originalIds: string[]=Array.isArray(data.memberIds) ? data.memberIds : [];
-    const memberIds=data.status==='checked_out'?originalIds:originalIds.filter(id=>!Object.prototype.hasOwnProperty.call(data.memberCheckouts||{},id));
+    const memberIds=checkedOut?originalIds:originalIds.filter(id=>!Object.prototype.hasOwnProperty.call(data.memberCheckouts||{},id));
     return [{ id: item.id, householdId: data.householdId, householdName: data.householdName ?? 'Household',
       householdDisplayId: data.householdDisplayId ?? data.householdReference ?? null,
-      evacuationCenterId: data.evacuationCenterId, evacuationCenter: data.evacuationCenter ?? data.centerName ?? '',
-      memberIds, memberNames: data.status==='checked_out'||!data.memberCheckouts ? data.memberNames??[] : memberIds.map(id=>(data.memberNames||[])[originalIds.indexOf(id)]||'Name not recorded'), peopleCount: data.status==='checked_out'||!data.memberCheckouts?data.peopleCount??0:memberIds.length,
+      evacuationCenterId: data.evacuationCenterId, evacuationCenter: checkedOut ? data.evacuationCenter ?? data.centerName ?? permitted.get(data.evacuationCenterId)?.name ?? '' : permitted.get(data.evacuationCenterId)?.name ?? data.evacuationCenter ?? data.centerName ?? '',
+      memberIds, memberNames: checkedOut||!data.memberCheckouts ? data.memberNames??[] : memberIds.map(id=>(data.memberNames||[])[originalIds.indexOf(id)]||'Name not recorded'), peopleCount: checkedOut||!data.memberCheckouts?data.peopleCount??0:memberIds.length,
       originalMemberIds: originalIds, originalMemberNames: data.memberNames ?? [], memberCheckouts: Object.fromEntries(Object.entries(data.memberCheckouts ?? {}).map(([id,checkout])=>[id,{checkedOutAt:millis((checkout as any)?.checkedOutAt)}])),
       checkedOutAt: millis(data.checkedOutAt), barangayId: data.barangayId ?? null,
-      status: data.status ?? 'checked_in', recordedBy: data.recordedBy ?? null,
+      status: checkedOut ? 'checked_out' : 'checked_in', recordedBy: data.recordedBy ?? null,
       recordedAt: millis(data.observedAt) ?? millis(data.recordedAt) ?? millis(data.createdAt) }];
   });
   const householdIds = [...new Set(rows.filter(row => row.status === 'checked_in').map(row => row.householdId).filter(validDocumentId))];
+  const centerNames = new Map([...permitted].map(([id, center]) => [id, String(center.name ?? '')]));
   const rosters = new Map(await Promise.all(householdIds.map(async id => {
     const house=await db.doc('households/' + id).get();
     const completeScope=isMunicipalityAdmin(profile!.role)||canonical(house.data()?.barangayId)===canonical(profile!.barangayId);
     const history=completeScope?[...unique.values()].filter(doc=>doc.data().householdId===id).map(doc=>({...doc.data(),id:doc.id})):
       (await records.where('householdId','==',id).get()).docs.map(doc=>({...doc.data(),id:doc.id}));
-    return [id, house.exists ? householdRoster(id, house.data(), history) : null] as const;
+    return [id, house.exists ? householdRoster(id, house.data(), history, centerNames) : null] as const;
   })));
   return rows.map(row => ({...row, householdRoster:rosters.get(row.householdId) ?? null}));
 }

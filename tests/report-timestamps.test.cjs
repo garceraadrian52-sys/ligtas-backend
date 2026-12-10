@@ -69,7 +69,7 @@ test('individual report endpoints cannot leave an incident partially resolved or
     const previousWrites = writes;
     for (const status of ['Resolved', 'Rejected', 'Pending', 'Verified']) {
       const response = await update(status);
-      assert.equal(response.status, ['Pending', 'Verified'].includes(status) ? 403 : 409);
+      assert.equal(response.status, status === 'Resolved' ? 409 : 403);
       if (response.status === 409) assert.match((await response.json()).error, /incident/);
     }
     assert.equal(writes, previousWrites); assert.equal(saved.status, 'Verified');

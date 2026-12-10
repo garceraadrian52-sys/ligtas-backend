@@ -5,6 +5,7 @@ import { normalizeRole, isMunicipalityAdmin } from './roles';
 import { validDocumentId } from './inputValidation';
 import { AttendanceError } from './memberAttendance';
 import { recordedMillis } from './reportAnalytics';
+import { isActiveAttendance } from './evacuationOccupancy';
 const databaseScopes=new WeakMap<object,number>();let nextScope=0;
 export function householdHistory(db:Firestore,tx:Transaction,id:string,active:any) {
   const load=async()=>(await tx.get(db.collection('evacuationRecords').where('householdId','==',id))).docs.map(doc=>({...doc.data(),id:doc.id}));
@@ -16,15 +17,19 @@ export function householdHistory(db:Firestore,tx:Transaction,id:string,active:an
   return cachedFirestoreRead('household-history:'+databaseScopes.get(db)+':'+id+':'+version,load,30_000);
 }
 
-export function householdRoster(id: string, household: any, records: any[]) {
+export function householdRoster(id: string, household: any, records: any[], centerNames = new Map<string, string>()) {
   const members = (household.members ?? []).map((member: any) => {
-    const events = records.filter(record => record.memberIds?.includes(member.id)).map(record => {
+    const events = records.filter(record => Array.isArray(record.memberIds) && record.memberIds.includes(member.id)
+      && (isActiveAttendance(record) || String(record.status).toLowerCase() === 'checked_out')).map(record => {
       const checkout = record.memberCheckouts?.[member.id];
       const checkedOutAt = recordedMillis(checkout?.checkedOutAt ?? record.checkedOutAt);
-      const checkedInAt = recordedMillis(record.recordedAt ?? record.checkedInAt ?? record.createdAt);
+      const checkedInAt = recordedMillis(record.observedAt ?? record.recordedAt ?? record.checkedInAt ?? record.createdAt);
+      const active = isActiveAttendance(record) && !checkout;
+      const savedName = record.evacuationCenter || record.centerName;
+      const registeredName = centerNames.get(record.evacuationCenterId);
       return { recordId: record.id, centerId: record.evacuationCenterId,
-        centerName: record.evacuationCenter ?? record.centerName ?? 'Center name not recorded', checkedInAt,
-        checkedOutAt, checkedOut:Boolean(checkout)||record.status==='checked_out', active: record.status === 'checked_in' && !checkout };
+        centerName: (active ? registeredName || savedName : savedName || registeredName) || 'Center name not recorded',
+        checkedInAt, checkedOutAt, checkedOut:Boolean(checkout)||String(record.status).toLowerCase()==='checked_out', active };
     }).sort((a, b) => Math.max(b.checkedInAt ?? 0, b.checkedOutAt ?? 0) - Math.max(a.checkedInAt ?? 0, a.checkedOutAt ?? 0));
     const active = events.filter(event => event.active), latest = active[0] ?? events[0];
     return { id: member.id, name: member.name, relationship: member.relationship ?? 'Household member',
@@ -52,6 +57,10 @@ export function loadHouseholdAttendance(db: Firestore, uid: string, id: string) 
     const member = profile.householdId === id && (household.createdBy === uid || household.memberUids?.includes(uid) || household.members?.some((item: any) => item.userId === uid));
     if (!isMunicipalityAdmin(role) && !(role === 'RESIDENT' && member)) throw new AttendanceError(403, 'Only household members and municipality administrators can view this household attendance.');
     const records = await transaction.get(db.collection('evacuationRecords').where('householdId', '==', id));
-    return householdRoster(id, household, records.docs.map(doc => ({ ...doc.data(), id: doc.id })));
+    const history = records.docs.map(doc => ({ ...doc.data(), id: doc.id }));
+    const centerIds = [...new Set(records.docs.map(doc => doc.data().evacuationCenterId).filter(validDocumentId))];
+    const centers = await Promise.all(centerIds.map(centerId => transaction.get(db.doc('evacuationCenters/' + centerId))));
+    const centerNames = new Map(centers.filter(center => center.exists).map(center => [center.id, String(center.data()?.name ?? '')]));
+    return householdRoster(id, household, history, centerNames);
   });
 }
